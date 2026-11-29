@@ -338,12 +338,15 @@ struct BoxNeighbors {
 // Kernels
 // ---------------------------------------------------------------------------------------------
 
-/// One thread per source grid: its upper-node count, and the bounding box of each upper node at
-/// `boxes + 6 * upperStart[g]` (min xyz, then max xyz).
+/// One thread per source grid: its upper-node count, and a box per upper node at
+/// `boxes + 6 * upperStart[g]` (min xyz, then max xyz). The box is the node's active-voxel bbox, or
+/// with `extents` the node's whole index extent, which needs only its origin and so no bbox
+/// statistics (a grid written with StatsMode::Disable has none).
 static __global__ void
 gatherUpperBBoxes(const GridT *const *grids,
                   const int64_t *upperStart,
                   int32_t numGrids,
+                  bool extents,
                   int32_t *counts,
                   int32_t *boxes) {
     const int32_t g = blockIdx.x * blockDim.x + threadIdx.x;
@@ -359,8 +362,11 @@ gatherUpperBBoxes(const GridT *const *grids,
             continue;
         }
         if (n < capacity) {
-            const nanovdb::CoordBBox b = root.getChild(tile)->bbox();
-            int32_t *out               = boxes + 6 * (upperStart[g] + n);
+            const UpperT *upper = root.getChild(tile);
+            const nanovdb::CoordBBox b =
+                extents ? nanovdb::CoordBBox::createCube(upper->origin(), UpperT::DIM)
+                        : upper->bbox();
+            int32_t *out = boxes + 6 * (upperStart[g] + n);
             for (int a = 0; a < 3; ++a) {
                 out[a]     = b.min()[a];
                 out[3 + a] = b.max()[a];
@@ -600,8 +606,9 @@ sourceFromGridBatch(const GridBatchData &batch) {
         src.leafCounts.push_back(leaves);
         // Every upper node holds at least one leaf, so `leaves` also bounds the upper nodes; it
         // keeps a grid with a few far-flung voxels from sizing the readback by its bbox volume. An
-        // empty bbox on a grid with leaves falls back to `leaves`, so a bad bbox reaches
-        // processedTiles' empty-bbox check rather than failing the capacity check here.
+        // empty bbox on a grid with leaves (one written without bbox statistics) falls back to
+        // `leaves`, so Prune and Union still build it, and the other ops reach processedTiles'
+        // empty-bbox check rather than failing the capacity check here.
         int64_t capacity = 0;
         if (leaves > 0) {
             const nanovdb::CoordBBox bbox = batch.bboxAt(i);
@@ -750,11 +757,21 @@ sourceLeafTables(const BatchedTopologySource &src, cudaStream_t stream) {
     return tables;
 }
 
-/// Each source grid's upper-node bounding boxes, read back with one host wait. When `src` joins two
-/// sources (a Union pass), `secondSourceStart` is the first grid of the second one, and errors name
-/// that source's grids by their own index.
+/// Whether `op` derives its root tiles from its source upper nodes' active-voxel bboxes. Prune and
+/// Union keep each source upper node's own root tile, so they read the nodes' extents instead and
+/// accept grids written without bbox statistics.
+constexpr bool
+readsActiveUpperBBoxes(TopologyPassSpec::Op op) {
+    return op != TopologyPassSpec::Op::Prune && op != TopologyPassSpec::Op::Union;
+}
+
+/// Each source grid's upper-node boxes for a pass of `op`, read back with one host wait: their
+/// active-voxel bboxes, or their extents where `op` needs only the root tile (see
+/// readsActiveUpperBBoxes). When `src` joins two sources (a Union pass), `secondSourceStart` is the
+/// first grid of the second one, and errors name that source's grids by their own index.
 inline std::vector<std::vector<nanovdb::CoordBBox>>
 readUpperBBoxes(const BatchedTopologySource &src,
+                TopologyPassSpec::Op op,
                 cudaStream_t stream,
                 int32_t secondSourceStart = -1) {
     checkTopologySource(src);
@@ -775,6 +792,7 @@ readUpperBBoxes(const BatchedTopologySource &src,
         reinterpret_cast<const GridT *const *>(gridsDev.data_ptr<int64_t>()),
         upperStartDev.data_ptr<int64_t>(),
         numGrids,
+        !readsActiveUpperBBoxes(op),
         dev.data_ptr<int32_t>(),
         dev.data_ptr<int32_t>() + numGrids);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -807,10 +825,12 @@ readUpperBBoxes(const BatchedTopologySource &src,
     return uppers;
 }
 
-/// The speculative root tiles of one output grid, from the upper-node bounding boxes of its source
-/// grid (Union: of both sources' grids), as NanoVDB's single-grid consumers derive them for each
-/// op. An upper node with an empty bbox throws: its leaves would still be processed, and the mask
-/// fills would look up a root tile that was never added.
+/// The speculative root tiles of one output grid, from the upper-node boxes readUpperBBoxes reads
+/// for `pass.op` from its source grid (Union: from both sources' grids), as NanoVDB's single-grid
+/// consumers derive them for each op. An upper node with an empty box throws: its leaves would
+/// still be processed, and the mask fills would look up a root tile that was never added. Only an
+/// active-voxel bbox can be empty, as on a grid written without bbox statistics; Prune and Union
+/// read node extents, which never are.
 inline ProcessedTileMap
 processedTiles(const std::vector<nanovdb::CoordBBox> &uppers, const TopologyPassSpec &pass) {
     namespace topo = nanovdb::tools::cuda::topology::detail;
@@ -837,11 +857,13 @@ processedTiles(const std::vector<nanovdb::CoordBBox> &uppers, const TopologyPass
             break;
         case TopologyPassSpec::Op::Prune:
             // Pruning keeps every source root tile speculatively, as NanoVDB's PruneGrid does; the
-            // builder drops tiles whose upper node ends up empty.
+            // builder drops tiles whose upper node ends up empty. `b` is the node's extent, so
+            // b.min() is its origin.
             topo::insertProcessedTile<RootT>(tiles, b.min());
             break;
         case TopologyPassSpec::Op::Union:
-            // `uppers` holds both sources' upper nodes, and each one's root tile is kept. NanoVDB's
+            // `uppers` holds both sources' upper-node extents, and each one's root tile (at its
+            // origin, b.min()) is kept. NanoVDB's
             // MergeGrids keeps every root tile of either source instead, value tiles included;
             // fvdb's index grids have none, so the output roots match.
             topo::insertProcessedTile<RootT>(tiles, b.min());
@@ -860,7 +882,7 @@ passTiles(const BatchedTopologySource &src, const TopologyPassSpec &pass, cudaSt
     const size_t numGrids = src.grids.size();
     std::vector<ProcessedTileMap> tiles(numGrids);
     if (pass.op != TopologyPassSpec::Op::Union) {
-        const auto uppers = readUpperBBoxes(src, stream);
+        const auto uppers = readUpperBBoxes(src, pass.op, stream);
         for (size_t g = 0; g < numGrids; ++g) {
             tiles[g] = processedTiles(uppers[g], pass);
         }
@@ -875,7 +897,7 @@ passTiles(const BatchedTopologySource &src, const TopologyPassSpec &pass, cudaSt
     both.upperCapacity.insert(both.upperCapacity.end(),
                               pass.other->upperCapacity.begin(),
                               pass.other->upperCapacity.end());
-    auto uppers = readUpperBBoxes(both, stream, int32_t(numGrids));
+    auto uppers = readUpperBBoxes(both, pass.op, stream, int32_t(numGrids));
     for (size_t g = 0; g < numGrids; ++g) {
         std::vector<nanovdb::CoordBBox> &grid = uppers[g];
         grid.insert(grid.end(), uppers[numGrids + g].begin(), uppers[numGrids + g].end());

@@ -33,6 +33,21 @@ namespace {
 
 namespace b = batched;
 
+// Empties the bbox of every upper node of `grid`, as on a grid written with StatsMode::Disable:
+// CreateNanoGrid still stores each node's origin in mBBox[0] (origin() reads it back) but leaves
+// mBBox[1] unset.
+__global__ void
+clearUpperBBoxes(b::GridT *grid) {
+    b::RootT &root = grid->tree().root();
+    for (uint32_t t = 0; t < root.tileCount(); ++t) {
+        auto *tile = root.tile(t);
+        if (tile->isChild()) {
+            nanovdb::CoordBBox &bbox = root.getChild(tile)->data()->mBBox;
+            bbox[1]                  = bbox[0].offsetBy(-1);
+        }
+    }
+}
+
 // Runs `fn` and expects a c10::Error whose message contains `substr`.
 template <typename Fn>
 void
@@ -83,7 +98,7 @@ class BatchedTopologyBuilderTest : public ::testing::Test {
     // Root-tile maps for buildChunk, as runBatchedTopologyPass derives them.
     std::vector<b::ProcessedTileMap>
     tilesFor(const b::TopologyPassSpec &pass) const {
-        const auto uppers = b::readUpperBBoxes(mSource, mStream);
+        const auto uppers = b::readUpperBBoxes(mSource, pass.op, mStream);
         std::vector<b::ProcessedTileMap> tiles;
         for (const auto &u: uppers) {
             tiles.push_back(b::processedTiles(u, pass));
@@ -175,6 +190,34 @@ TEST_F(BatchedTopologyBuilderTest, UnionWithItselfKeepsEverySourceLeaf) {
     b::BatchedTopologyResult chunk;
     b::buildChunk(mSource, pass, 0, int32_t(mSource.grids.size()), tiles, chunk, mStream);
     EXPECT_EQ(chunk.leafCounts, mSource.leafCounts);
+}
+
+TEST_F(BatchedTopologyBuilderTest, PruneAndUnionNeedNoUpperNodeBBoxes) {
+    // Prune and Union keep each source upper node's root tile, so they read node origins rather
+    // than the bbox statistics a grid written with StatsMode::Disable lacks.
+    for (const b::GridT *grid: mSource.grids) {
+        clearUpperBBoxes<<<1, 1, 0, mStream>>>(const_cast<b::GridT *>(grid));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    const int32_t numGrids = int32_t(mSource.grids.size());
+    for (const auto &pass: {b::TopologyPassSpec::prune(keepMasks(), mNumLeaves),
+                            b::TopologyPassSpec::unite(mSource)}) {
+        b::BatchedTopologyResult result = b::runBatchedTopologyPass(mSource, pass, mStream);
+        EXPECT_EQ(result.leafCounts, mSource.leafCounts);
+        b::BatchedTopologyResult chunk;
+        b::buildChunk(
+            mSource, pass, 0, numGrids, b::passTiles(mSource, pass, mStream), chunk, mStream);
+        EXPECT_EQ(chunk.leafCounts, mSource.leafCounts);
+    }
+    // A pass that sizes its root tiles by the bboxes still rejects the grids.
+    expectThrowsWith(
+        [&] {
+            b::runBatchedTopologyPass(
+                mSource,
+                b::TopologyPassSpec::boxDilate(nanovdb::Coord(-1), nanovdb::Coord(1)),
+                mStream);
+        },
+        "upper node with no bbox");
 }
 
 // The spec keeps a pointer to its second source, so a temporary one must not compile.
