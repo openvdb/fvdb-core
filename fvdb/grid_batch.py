@@ -1178,7 +1178,7 @@ class GridBatch:
         """Smooth a per-voxel field on this grid batch with the 6-neighbour umbrella Laplacian.
 
         Each pass moves every voxel toward the mean of its six face neighbours,
-        ``out = in + w * (mean(neighbours) - in)``, for every channel independently; ``mode``
+        ``out = (1 - w) * in + w * mean(neighbours)``, for every channel independently; ``mode``
         selects the passes per iteration (see :class:`~fvdb.SmoothingMode`). The grid topology is
         unchanged.
 
@@ -1191,7 +1191,8 @@ class GridBatch:
                 neighbour is read. ``None`` (default) for zero flux (the face contributes nothing),
                 or a non-negative ``b`` -- one for the batch or one per grid -- read as ``-b`` beside
                 a negative centre value and ``+b`` otherwise (sign continuation, for signed fields;
-                for a narrow-band SDF pass ``band * voxel_sizes[:, 0]``).
+                for a narrow-band SDF pass ``band`` times each grid's voxel size, read on the host with
+                :meth:`voxel_size_at` so the call needs no synchronization).
 
         Returns:
             smoothed (JaggedTensor): The smoothed field, same shape and ordering as ``field``.

@@ -605,6 +605,19 @@ class ReinitializeSdfTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "one value per voxel"):
                         grid.rebuild_narrow_band(values)
 
+    def test_batch_field_with_mismatched_split_rejected(self):
+        """Right total and grid count, but rows split between grids differently from the batch."""
+        g1 = _dense_cube_grid(self.vx, half=4, device=self.device)
+        g2 = _dense_cube_grid(self.vx, half=3, device=self.device)
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([g1.ijk, g2.ijk]), voxel_sizes=self.vx, origins=0.0)
+        n1, n2 = g1.num_voxels, g2.num_voxels
+        self.assertNotEqual(n1, n2)
+        swapped = fvdb.JaggedTensor([torch.ones(n2, device=self.device), -torch.ones(n1, device=self.device)])
+        with self.assertRaisesRegex(ValueError, "each grid"):
+            gb.reinitialize_sdf(swapped, band=self.band)
+        with self.assertRaisesRegex(ValueError, "each grid"):
+            gb.rebuild_narrow_band(swapped, band=self.band)
+
     def test_options_after_band_are_keyword_only(self):
         """Calls written for the removed smooth/smoothing positions must fail, not rebind to order."""
         field = self.analytic.clamp(-self.bw, self.bw)

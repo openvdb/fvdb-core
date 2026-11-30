@@ -1614,7 +1614,7 @@ class Grid:
         """Smooth a per-voxel field on this grid with the 6-neighbour umbrella Laplacian.
 
         Each pass moves every voxel toward the mean of its six face neighbours,
-        ``out = in + w * (mean(neighbours) - in)``, for every channel independently; ``mode``
+        ``out = (1 - w) * in + w * mean(neighbours)``, for every channel independently; ``mode``
         selects the passes per iteration (see :class:`~fvdb.SmoothingMode`). The grid topology is
         unchanged.
 

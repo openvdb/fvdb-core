@@ -6,6 +6,7 @@
 
 #include <fvdb/detail/dispatch/ForEachActiveVoxel.cuh>
 #include <fvdb/detail/ops/LaplacianSmooth.h>
+#include <fvdb/detail/utils/JaggedGridChecks.h>
 
 #include <nanovdb/NanoVDB.h>
 
@@ -97,21 +98,12 @@ laplacianSmooth(const GridBatchData &batchHdl,
                       " voxels");
     TORCH_CHECK_VALUE(field.num_outer_lists() == batchHdl.batchSize(),
                       "field batch size does not match the grid batch size");
-    // With one grid a matching total implies a matching split, so only batches pay for comparing
-    // the per-grid offsets (one synchronization).
-    if (batchHdl.batchSize() > 1) {
-        TORCH_CHECK_VALUE(field.joffsets().numel() == batchHdl.voxelOffsets().numel() &&
-                              torch::equal(field.joffsets(), batchHdl.voxelOffsets()),
-                          "field must have one row per voxel of each grid in the batch");
-    }
     TORCH_CHECK_VALUE(iterations >= 0, "iterations must be >= 0");
     batchHdl.checkDevice(field);
+    checkFieldMatchesGridSplit(batchHdl, field);
     TORCH_CHECK(field.device().is_cuda(), "laplacian_smooth currently requires a CUDA device");
     TORCH_CHECK_TYPE(data.scalar_type() == torch::kFloat32 || data.scalar_type() == torch::kFloat64,
                      "laplacian_smooth supports float32 or float64 fields");
-    if (data.requires_grad()) {
-        TORCH_WARN_ONCE("laplacian_smooth is not differentiable; the result has no gradient");
-    }
 
     torch::Tensor boundary;
     if (boundaryValues.has_value()) {
@@ -156,7 +148,7 @@ laplacianSmooth(const GridBatchData &batchHdl,
     const int64_t channels    = input.dim() == 2 ? input.size(1) : 1;
     if (numPasses == 0 || input.numel() == 0) {
         out.copy_(input.detach()); // the op is not differentiable, so neither is its copy
-        return batchHdl.jaggedTensor(out);
+        return field.jagged_like(out);
     }
 
     c10::cuda::CUDAGuard deviceGuard(batchHdl.device());
@@ -176,7 +168,7 @@ laplacianSmooth(const GridBatchData &batchHdl,
             source = destination;
         }
     });
-    return batchHdl.jaggedTensor(out);
+    return field.jagged_like(out);
 }
 
 } // namespace ops

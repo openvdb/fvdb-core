@@ -29,6 +29,9 @@ fVDB Version History
 - Reduced `reinitialize_sdf` peak scratch memory from 6x the field (7x at order 2) to 2x at order 1 or 2 and 3x at
   order 3. The input tensor doubles as the frozen phi0, and the non-finite check reduces the field to its min and
   max instead of materializing a per-voxel mask (#796).
+- Fixed `GridBatch.reinitialize_sdf` and `rebuild_narrow_band` accepting a field whose rows are split between grids
+  differently from the grid batch, which redistanced and pruned against the wrong grid's rows. Such a field now
+  raises `ValueError`. A field built from the grid passes without a device synchronization.
 - Added `laplacian_smooth` on `Grid`, `GridBatch` and `fvdb.functional`: umbrella-Laplacian smoothing of any
   per-voxel field (`(N,)` or `(N, C)`) with the `SmoothingMode.MEAN_CURVATURE` or `SmoothingMode.TAUBIN`
   schedule. Inactive face neighbours either contribute nothing (zero flux, the default) or, given a

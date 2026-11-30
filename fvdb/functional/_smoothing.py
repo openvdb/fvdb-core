@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Sequence
 
 import torch
@@ -29,7 +30,8 @@ def _boundary_values(
     """One boundary value per grid as a 1-D tensor, or ``None`` for zero flux.
 
     Python numbers stay on the host (as float64, so they are rounded once, to the field's dtype),
-    where the op validates them without a device synchronization; a tensor keeps its device."""
+    where the op validates them without a device synchronization; a tensor keeps its device (a
+    device tensor costs one synchronization to validate)."""
     if boundary_value is None:
         return None
     if isinstance(boundary_value, torch.Tensor):
@@ -43,6 +45,11 @@ def _boundary_values(
     return values
 
 
+def _warn_if_requires_grad(data: torch.Tensor) -> None:
+    if data.requires_grad:
+        warnings.warn("laplacian_smooth is not differentiable; the result has no gradient", stacklevel=3)
+
+
 def laplacian_smooth_batch(
     grid: GridBatch,
     field: JaggedTensor,
@@ -53,7 +60,7 @@ def laplacian_smooth_batch(
     """Smooth a per-voxel field on a grid batch with the 6-neighbour umbrella Laplacian.
 
     Each pass moves every voxel toward the mean of its six face neighbours,
-    ``out = in + w * (mean(neighbours) - in)``, reading the field as it was before the pass, and
+    ``out = (1 - w) * in + w * mean(neighbours)``, reading the field as it was before the pass, and
     treats every channel independently. :attr:`~fvdb.SmoothingMode.MEAN_CURVATURE` applies one
     pass with ``w = 1`` per iteration (on a signed distance field this approximates
     mean-curvature flow, which shrinks surfaces); :attr:`~fvdb.SmoothingMode.TAUBIN` applies a
@@ -83,7 +90,8 @@ def laplacian_smooth_batch(
           smooth an SDF, redistance afterwards::
 
               sdf = grid.reinitialize_sdf(field, band=band)
-              sdf = grid.laplacian_smooth(sdf, iterations=n, boundary_value=band * grid.voxel_sizes[:, 0])
+              bw = [band * float(grid.voxel_size_at(i)[0]) for i in range(grid.grid_count)]
+              sdf = grid.laplacian_smooth(sdf, iterations=n, boundary_value=bw)
               sdf = grid.reinitialize_sdf(sdf, band=band)
 
         * With ``w = 1`` the update replaces each voxel with its neighbour mean, which does not
@@ -91,13 +99,18 @@ def laplacian_smooth_batch(
           for such data.
         * The weights are uniform and do not depend on the voxel size. NaN/Inf values are not
           rejected and spread to their face neighbours each pass. Not differentiable (an input that
-          requires grad gets a one-time warning). CUDA only.
-        * ``boundary_value`` given as Python numbers or a host tensor adds no host-device
-          synchronization; a device tensor, such as one derived from ``grid.voxel_sizes``, costs
-          one.
+          requires grad gets a warning). CUDA only.
+        * Synchronization: none when ``field`` shares the grid's offsets (built with
+          :meth:`~fvdb.GridBatch.jagged_like` or returned by an op on this grid) and
+          ``boundary_value`` is Python numbers or a host tensor. :meth:`~fvdb.GridBatch.voxel_size_at`
+          reads the host copy of a grid's voxel size, so the recipe above stays sync-free;
+          ``grid.voxel_sizes`` is on the device. A batch field with its own offsets (for example
+          one assembled from a list of tensors) costs one synchronization to check its per-grid
+          split, and a device ``boundary_value`` costs one to validate.
 
     .. seealso:: :func:`laplacian_smooth_single`, :func:`reinitialize_sdf_batch`
     """
+    _warn_if_requires_grad(field.jdata)
     boundary = _boundary_values(boundary_value, grid.grid_count)
     result = _fvdb_cpp.laplacian_smooth(grid.data, field._impl, iterations, _to_cpp_smoothing(mode), boundary)
     return JaggedTensor(impl=result)
@@ -130,7 +143,13 @@ def laplacian_smooth_single(
 
     .. seealso:: :func:`laplacian_smooth_batch`, :func:`reinitialize_sdf_single`
     """
+    _warn_if_requires_grad(field)
     boundary = _boundary_values(boundary_value, 1)
-    field_jt = JaggedTensor(field)
-    result = _fvdb_cpp.laplacian_smooth(grid.data, field_jt._impl, iterations, _to_cpp_smoothing(mode), boundary)
+    if field.dim() > 0 and field.shape[0] == grid.num_voxels and field.device == grid.device:
+        # Shares the grid's offsets, so no device work; JaggedTensor(field) would build them on the
+        # device and synchronize.
+        field_impl = grid.data.jagged_like(field)
+    else:
+        field_impl = JaggedTensor(field)._impl  # let the op report the mismatch
+    result = _fvdb_cpp.laplacian_smooth(grid.data, field_impl, iterations, _to_cpp_smoothing(mode), boundary)
     return JaggedTensor(impl=result).jdata

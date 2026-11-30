@@ -3,6 +3,7 @@
 //
 #include <fvdb/detail/VbmCache.h>
 #include <fvdb/detail/ops/ReinitializeSdf.h>
+#include <fvdb/detail/utils/JaggedGridChecks.h>
 #include <fvdb/detail/utils/cuda/ForEachVbmCUDA.cuh>
 
 #include <nanovdb/NanoVDB.h>
@@ -518,6 +519,7 @@ reinitializeSdf(const GridBatchData &batchHdl,
     TORCH_CHECK_VALUE(band >= 1, "band must be >= 1");
     TORCH_CHECK_VALUE(order >= 1 && order <= 3, "order must be 1, 2, or 3");
     batchHdl.checkDevice(field);
+    checkFieldMatchesGridSplit(batchHdl, field);
     TORCH_CHECK(field.device().is_cuda(),
                 "reinitialize_sdf currently requires a CUDA device (VoxelBlockManager solver)");
     TORCH_CHECK_TYPE(field.scalar_type() == torch::kFloat32 ||

@@ -32,6 +32,23 @@ def _validated_scalar_field(field: torch.Tensor, num_voxels: int) -> torch.Tenso
     return field.reshape(-1)
 
 
+def _check_field_split(grid: GridBatch, field: JaggedTensor) -> None:
+    """Raise unless ``field`` splits its rows between grids exactly as ``grid`` does.
+
+    Python counterpart of the C++ ops' check, needed before padding, which indexes rows by
+    ``field.joffsets``. A field built from the grid shares its offsets tensor and passes without
+    device work; a field with its own offsets is compared on the device (one synchronization)."""
+    if grid.grid_count <= 1:
+        return
+    field_offsets, grid_offsets = field.joffsets, grid.joffsets
+    if field_offsets.shape == grid_offsets.shape and field_offsets.data_ptr() == grid_offsets.data_ptr():
+        return
+    if field_offsets.shape != grid_offsets.shape or not torch.equal(
+        field_offsets.to(grid_offsets.device), grid_offsets
+    ):
+        raise ValueError("field must have one row per voxel of each grid in the batch")
+
+
 # ---------------------------------------------------------------------------
 #  sign-aware padding (shared by rebuild_narrow_band_{single,batch})
 # ---------------------------------------------------------------------------
@@ -151,7 +168,8 @@ def reinitialize_sdf_batch(
           continuation at ``band*vx`` and redistance again::
 
               sdf = reinitialize_sdf_batch(grid, field, band)
-              sdf = laplacian_smooth_batch(grid, sdf, n, boundary_value=band * grid.voxel_sizes[:, 0])
+              bw = [band * float(grid.voxel_size_at(i)[0]) for i in range(grid.grid_count)]
+              sdf = laplacian_smooth_batch(grid, sdf, n, boundary_value=bw)
               sdf = reinitialize_sdf_batch(grid, sdf, band)
 
     .. seealso:: :func:`reinitialize_sdf_single`, :func:`rebuild_narrow_band_batch`,
@@ -242,7 +260,8 @@ def rebuild_narrow_band_batch(
           without padding::
 
               g, sdf = rebuild_narrow_band_batch(grid, field, band, prune=False)
-              sdf = laplacian_smooth_batch(g, sdf, n, boundary_value=band * g.voxel_sizes[:, 0])
+              bw = [band * float(g.voxel_size_at(i)[0]) for i in range(g.grid_count)]
+              sdf = laplacian_smooth_batch(g, sdf, n, boundary_value=bw)
               g, sdf = rebuild_narrow_band_batch(g, sdf, band, pad=False)
 
     .. seealso:: :func:`rebuild_narrow_band_single`, :func:`reinitialize_sdf_batch`
@@ -250,6 +269,7 @@ def rebuild_narrow_band_batch(
     # per-grid narrow-band half-width; voxel size may vary across the batch
     band_width = band * grid.voxel_sizes[:, 0]
     field = field.jagged_like(_validated_scalar_field(field.jdata, grid.total_voxels))
+    _check_field_split(grid, field)
     if pad:
         grid, field = _pad_with_sign_batch(grid, field, band, band_width)
     phi = reinitialize_sdf_batch(grid, field, band, order=order, redistance_iters=redistance_iters)

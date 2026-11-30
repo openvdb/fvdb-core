@@ -105,8 +105,31 @@ class LaplacianSmoothTests(unittest.TestCase):
         field = self.sdf.clone().requires_grad_(True)
         for iterations in (0, 1):
             with self.subTest(iterations=iterations):
-                out = self.grid.laplacian_smooth(field, iterations=iterations)
+                with self.assertWarnsRegex(UserWarning, "not differentiable"):
+                    out = self.grid.laplacian_smooth(field, iterations=iterations)
                 self.assertFalse(out.requires_grad)
+
+    def test_grid_derived_fields_need_no_synchronization(self):
+        """A field sharing the grid's offsets, with host boundary values, adds no host-device sync."""
+        halves = [12, 10, 8]
+        gb = fvdb.GridBatch.from_points(fvdb.JaggedTensor([self._cube_points(h) for h in halves]), voxel_sizes=self.vx)
+        field = gb.jagged_like(torch.randn(gb.total_voxels, device=self.device))
+        boundary = [3 * float(gb.voxel_size_at(i)[0]) for i in range(gb.grid_count)]
+        cases = (
+            (gb, field, boundary),
+            (gb, field, None),
+            (self.grid, self.sdf, 3 * self.vx),
+        )
+        for grid, values, b in cases:  # warm up: the first call builds the grid's VoxelBlockManagers
+            grid.laplacian_smooth(values, iterations=2, boundary_value=b)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            for grid, values, b in cases:
+                out = grid.laplacian_smooth(values, iterations=2, boundary_value=b)
+                grid.laplacian_smooth(out, iterations=1, boundary_value=b)  # chained output
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
 
     def test_mean_curvature_pass_is_exactly_the_neighbour_mean(self):
         """A large centre value must not cancel its neighbours' signal in float32."""

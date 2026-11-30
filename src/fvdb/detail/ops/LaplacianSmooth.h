@@ -28,13 +28,21 @@ enum class SmoothingMode : int32_t {
 /// @brief Smooth a per-voxel field with the 6-neighbour umbrella Laplacian.
 ///
 /// Each pass replaces every voxel's value with
-///     out = in + weight * (mean of the 6 face-neighbour values - in),
-/// reading the pre-pass field (Jacobi update), for every channel independently. The grid topology
-/// is unchanged and the result has the same per-voxel ordering and shape as @p field.
+///     out = (1 - weight) * in + weight * (mean of the 6 face-neighbour values),
+/// reading the pre-pass field (Jacobi update), for every channel independently; at weight 1 this
+/// is exactly the neighbour mean. The grid topology is unchanged and the result has the same
+/// per-voxel ordering and shape as @p field. Not differentiable: the result never carries autograd
+/// history (the Python wrappers warn when the input requires grad).
+///
+/// Synchronization: none for a single grid or for a batch field that shares the grid's offsets
+/// (built with GridBatch.jagged_like or returned by an op on this grid), given host boundary
+/// values. A batch field with its own offsets tensor costs one synchronization to check its
+/// per-grid split, and device boundary values cost one to validate.
 ///
 /// @param batchHdl        Grid batch defining the sparse topology.
 /// @param field           Per-voxel field with shape (N,) or (N, C), N == totalVoxels, float32 or
-///                        float64.
+///                        float64, split between grids exactly as @p batchHdl is (ValueError
+///                        otherwise).
 /// @param iterations      Number of smoothing iterations (>= 0; 0 returns a copy). A Taubin
 ///                        iteration is two passes.
 /// @param mode            Which umbrella-Laplacian schedule each iteration applies.
@@ -43,9 +51,9 @@ enum class SmoothingMode : int32_t {
 ///                        1-D floating-point tensor, on the host or the field's device, of one
 ///                        non-negative value b per grid: the face reads as -b beside a negative
 ///                        centre value and +b otherwise (sign continuation, for signed fields such
-///                        as a narrow-band SDF with b = band * voxel size). Host values are
-///                        validated without a device synchronization.
-/// @return A new JaggedTensor on the same grid/ordering as @p field.
+///                        as a narrow-band SDF with b = band * voxel size).
+/// @return A new JaggedTensor with the same offsets and ordering as @p field (0 iterations returns
+///         a copy).
 JaggedTensor laplacianSmooth(const GridBatchData &batchHdl,
                              const JaggedTensor &field,
                              int iterations,
