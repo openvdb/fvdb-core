@@ -33,9 +33,13 @@ fVDB Version History
   per-voxel field (`(N,)` or `(N, C)`) with the `SmoothingMode.MEAN_CURVATURE` or `SmoothingMode.TAUBIN`
   schedule. Inactive face neighbours either contribute nothing (zero flux, the default) or, given a
   `boundary_value`, continue the centre voxel's sign at that magnitude, which is how narrow-band SDFs are smoothed.
-- **Breaking:** Removed the `smooth` and `smoothing` arguments from `reinitialize_sdf` and `rebuild_narrow_band`.
-  The same result comes from `reinitialize_sdf`, then `laplacian_smooth(sdf, iterations=smooth, mode=smoothing,
-  boundary_value=band * voxel_size)`, then `reinitialize_sdf` again.
+- **Breaking:** Removed the `smooth` and `smoothing` arguments from `reinitialize_sdf` and `rebuild_narrow_band`
+  (`Grid`, `GridBatch` and `fvdb.functional`), and made their arguments after `band` keyword-only so old
+  positional calls fail instead of rebinding. `reinitialize_sdf(field, band, smooth=n, smoothing=mode)` is now
+  `reinitialize_sdf`, then `laplacian_smooth(sdf, iterations=n, mode=mode, boundary_value=band * voxel_size)`,
+  then `reinitialize_sdf` again. `rebuild_narrow_band(field, band, smooth=n, smoothing=mode)` is now
+  `rebuild_narrow_band(field, band, prune=False)`, the same `laplacian_smooth` on the returned grid, then
+  `rebuild_narrow_band(sdf, band, pad=False)` on that grid.
 
 ## Version 0.6.0 - September 18, 2026
 

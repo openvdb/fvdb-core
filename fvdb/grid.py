@@ -1503,6 +1503,7 @@ class Grid:
         self,
         field: torch.Tensor,
         band: int = 3,
+        *,
         order: int = 1,
         redistance_iters: int = -1,
     ) -> torch.Tensor:
@@ -1555,12 +1556,13 @@ class Grid:
         """
         from . import functional
 
-        return functional.reinitialize_sdf_single(self, field, band, order, redistance_iters)
+        return functional.reinitialize_sdf_single(self, field, band, order=order, redistance_iters=redistance_iters)
 
     def rebuild_narrow_band(
         self,
         field: torch.Tensor,
         band: int = 3,
+        *,
         order: int = 1,
         redistance_iters: int = -1,
         pad: bool = True,
@@ -1593,11 +1595,14 @@ class Grid:
         Note:
             Applying this to its own output reproduces it (up to a voxel layer at the band edge).
             See :meth:`reinitialize_sdf` for the input contract (sign trusted, inactive neighbours
-            continue the adjacent sign, exact-``0`` voxels are no-data pass-through).
+            continue the adjacent sign, exact-``0`` voxels are no-data pass-through) and
+            :func:`fvdb.functional.rebuild_narrow_band_batch` for how to smooth while rebuilding.
         """
         from . import functional
 
-        return functional.rebuild_narrow_band_single(self, field, band, order, redistance_iters, pad, prune)
+        return functional.rebuild_narrow_band_single(
+            self, field, band, order=order, redistance_iters=redistance_iters, pad=pad, prune=prune
+        )
 
     def laplacian_smooth(
         self,

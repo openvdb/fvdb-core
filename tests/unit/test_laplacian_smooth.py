@@ -19,7 +19,7 @@ def reference_smooth(
 ) -> torch.Tensor:
     """Float64 torch transcription of LaplacianSmooth.cu.
 
-    Each pass is out = in + w * (mean of the 6 face neighbours - in), per channel, with an inactive
+    Each pass is out = (1 - w) * in + w * (mean of the 6 face neighbours), per channel, with an inactive
     face read as the centre value (boundary_value None) or as -/+boundary_value by the sign of the
     centre value. MEAN_CURVATURE is one w = 1 pass per iteration, TAUBIN a w = 0.5 then w = -0.53 pass.
     """
@@ -41,7 +41,7 @@ def reference_smooth(
             inactive = torch.where(x < 0, -b, b)
         faces = inactive[:, None, :].expand(-1, 6, -1).clone()
         faces[active] = x[face_index[active]]
-        x = x + w * (faces.sum(dim=1) / 6 - x)
+        x = (1 - w) * x + w * (faces.sum(dim=1) / 6)
     if squeeze:
         x = x[:, 0]
     return x.to(field.dtype)
@@ -100,6 +100,26 @@ class LaplacianSmoothTests(unittest.TestCase):
         out = self.grid.laplacian_smooth(self.sdf, iterations=0)
         self.assertTrue(torch.equal(out, self.sdf))
         self.assertNotEqual(out.data_ptr(), self.sdf.data_ptr())
+
+    def test_result_has_no_gradient_for_any_iteration_count(self):
+        field = self.sdf.clone().requires_grad_(True)
+        for iterations in (0, 1):
+            with self.subTest(iterations=iterations):
+                out = self.grid.laplacian_smooth(field, iterations=iterations)
+                self.assertFalse(out.requires_grad)
+
+    def test_mean_curvature_pass_is_exactly_the_neighbour_mean(self):
+        """A large centre value must not cancel its neighbours' signal in float32."""
+        ijk = self.grid.ijk
+        faces = torch.stack(
+            [self.grid.ijk_to_index(ijk + torch.tensor(o, device=ijk.device, dtype=ijk.dtype)) for o in _FACE_OFFSETS],
+            dim=1,
+        )
+        centre = int(torch.nonzero((faces >= 0).all(dim=1))[0].item())
+        field = torch.ones(self.grid.num_voxels, device=self.device)
+        field[centre] = 1e8
+        out = self.grid.laplacian_smooth(field, iterations=1)
+        self.assertEqual(out[centre].item(), 1.0)
 
     def test_smoothed_sdf_recipe_matches_reference(self):
         """The documented SDF recipe (redistance, smooth with sign continuation at band*vx, redistance)
@@ -180,6 +200,14 @@ class LaplacianSmoothTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             gb.laplacian_smooth(gb.jagged_like(torch.zeros(gb.total_voxels, device=self.device)), boundary_value=[0.1])
+        # Right total and grid count, but the rows are split between the grids differently.
+        counts = gb.num_voxels.tolist()
+        swapped = fvdb.JaggedTensor(
+            [torch.zeros(counts[1], device=self.device), torch.zeros(counts[0], device=self.device)]
+        )
+        self.assertNotEqual(counts[0], counts[1])
+        with self.assertRaises(ValueError):
+            gb.laplacian_smooth(swapped)
 
 
 if __name__ == "__main__":

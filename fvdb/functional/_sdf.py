@@ -96,6 +96,7 @@ def reinitialize_sdf_batch(
     grid: GridBatch,
     field: JaggedTensor,
     band: int = 3,
+    *,
     order: int = 1,
     redistance_iters: int = -1,
 ) -> JaggedTensor:
@@ -164,6 +165,7 @@ def reinitialize_sdf_single(
     grid: Grid,
     field: torch.Tensor,
     band: int = 3,
+    *,
     order: int = 1,
     redistance_iters: int = -1,
 ) -> torch.Tensor:
@@ -199,6 +201,7 @@ def rebuild_narrow_band_batch(
     grid: GridBatch,
     field: JaggedTensor,
     band: int = 3,
+    *,
     order: int = 1,
     redistance_iters: int = -1,
     pad: bool = True,
@@ -233,8 +236,14 @@ def rebuild_narrow_band_batch(
         sdf (JaggedTensor): The narrow-band SDF, aligned with ``out_grid``.
 
     Note:
-        Applying this to its own output reproduces it (up to a voxel layer at the band edge). See
-        :func:`reinitialize_sdf_batch` for the input contract.
+        * Applying this to its own output reproduces it (up to a voxel layer at the band edge). See
+          :func:`reinitialize_sdf_batch` for the input contract.
+        * To de-staircase while rebuilding, keep the padded grid, smooth on it, then rebuild it
+          without padding::
+
+              g, sdf = rebuild_narrow_band_batch(grid, field, band, prune=False)
+              sdf = laplacian_smooth_batch(g, sdf, n, boundary_value=band * g.voxel_sizes[:, 0])
+              g, sdf = rebuild_narrow_band_batch(g, sdf, band, pad=False)
 
     .. seealso:: :func:`rebuild_narrow_band_single`, :func:`reinitialize_sdf_batch`
     """
@@ -243,7 +252,7 @@ def rebuild_narrow_band_batch(
     field = field.jagged_like(_validated_scalar_field(field.jdata, grid.total_voxels))
     if pad:
         grid, field = _pad_with_sign_batch(grid, field, band, band_width)
-    phi = reinitialize_sdf_batch(grid, field, band, order, redistance_iters)
+    phi = reinitialize_sdf_batch(grid, field, band, order=order, redistance_iters=redistance_iters)
     if not prune:
         return grid, phi
     mask = phi.jdata.abs() < band_width.to(phi.jdata.device)[phi.jidx.long()] * 0.999
@@ -254,6 +263,7 @@ def rebuild_narrow_band_single(
     grid: Grid,
     field: torch.Tensor,
     band: int = 3,
+    *,
     order: int = 1,
     redistance_iters: int = -1,
     pad: bool = True,
@@ -288,7 +298,8 @@ def rebuild_narrow_band_single(
 
     Note:
         Applying this to its own output reproduces it (up to a voxel layer at the band edge). See
-        :func:`reinitialize_sdf_batch` for the input contract.
+        :func:`reinitialize_sdf_batch` for the input contract and :func:`rebuild_narrow_band_batch`
+        for how to smooth while rebuilding.
 
     .. seealso:: :func:`rebuild_narrow_band_batch`, :func:`reinitialize_sdf_single`
     """
@@ -297,7 +308,7 @@ def rebuild_narrow_band_single(
     field = _validated_scalar_field(field, grid.num_voxels)
     if pad:
         grid, field = _pad_with_sign_single(grid, field, band, band_width)
-    phi = reinitialize_sdf_single(grid, field, band, order, redistance_iters)
+    phi = reinitialize_sdf_single(grid, field, band, order=order, redistance_iters=redistance_iters)
     if not prune:
         return grid, phi
     mask = phi.abs() < band_width * 0.999

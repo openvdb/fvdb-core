@@ -605,6 +605,17 @@ class ReinitializeSdfTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "one value per voxel"):
                         grid.rebuild_narrow_band(values)
 
+    def test_options_after_band_are_keyword_only(self):
+        """Calls written for the removed smooth/smoothing positions must fail, not rebind to order."""
+        field = self.analytic.clamp(-self.bw, self.bw)
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([self.grid.ijk]), voxel_sizes=self.vx, origins=0.0)
+        for grid, values in ((self.grid, field), (gb, fvdb.JaggedTensor(field))):
+            with self.subTest(batch=isinstance(grid, fvdb.GridBatch)):
+                with self.assertRaises(TypeError):
+                    grid.reinitialize_sdf(values, 3, 2)  # type: ignore[misc]
+                with self.assertRaises(TypeError):
+                    grid.rebuild_narrow_band(values, 3, 2)  # type: ignore[misc]
+
     def test_sdf_rejects_nonfinite_values(self):
         """NaN must not be treated as new padding; neither solver accepts NaN or infinity."""
         gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([self.grid.ijk]), voxel_sizes=self.vx, origins=0.0)

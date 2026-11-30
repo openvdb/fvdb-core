@@ -64,8 +64,10 @@ laplacianPass(const GridBatchData &batchHdl,
                 ScalarT sum = ScalarT(0);
                 for (int k = 0; k < 6; ++k)
                     sum += row[k] >= 0 ? in[row[k] * channels + c] : inactive;
-                const ScalarT faceMean         = sum * (ScalarT(1) / ScalarT(6));
-                out[featureIdx * channels + c] = center + weight * (faceMean - center);
+                const ScalarT faceMean = sum * (ScalarT(1) / ScalarT(6));
+                // (1 - w) * center + w * mean rather than center + w * (mean - center): at w = 1
+                // it is exactly the mean, so a large centre cannot cancel the neighbours' signal.
+                out[featureIdx * channels + c] = (ScalarT(1) - weight) * center + weight * faceMean;
             }
         },
         dispatch::ActiveVoxelIteration::Vbm);
@@ -95,6 +97,13 @@ laplacianSmooth(const GridBatchData &batchHdl,
                       " voxels");
     TORCH_CHECK_VALUE(field.num_outer_lists() == batchHdl.batchSize(),
                       "field batch size does not match the grid batch size");
+    // With one grid a matching total implies a matching split, so only batches pay for comparing
+    // the per-grid offsets (one synchronization).
+    if (batchHdl.batchSize() > 1) {
+        TORCH_CHECK_VALUE(field.joffsets().numel() == batchHdl.voxelOffsets().numel() &&
+                              torch::equal(field.joffsets(), batchHdl.voxelOffsets()),
+                          "field must have one row per voxel of each grid in the batch");
+    }
     TORCH_CHECK_VALUE(iterations >= 0, "iterations must be >= 0");
     batchHdl.checkDevice(field);
     TORCH_CHECK(field.device().is_cuda(), "laplacian_smooth currently requires a CUDA device");
@@ -145,10 +154,8 @@ laplacianSmooth(const GridBatchData &batchHdl,
     const torch::Tensor input = data.contiguous();
     torch::Tensor out         = torch::empty_like(input);
     const int64_t channels    = input.dim() == 2 ? input.size(1) : 1;
-    // The output carries the grid's own per-grid offsets: the checks above match only the total
-    // row count and the number of grids, not how the rows are split between them.
     if (numPasses == 0 || input.numel() == 0) {
-        out.copy_(input);
+        out.copy_(input.detach()); // the op is not differentiable, so neither is its copy
         return batchHdl.jaggedTensor(out);
     }
 
