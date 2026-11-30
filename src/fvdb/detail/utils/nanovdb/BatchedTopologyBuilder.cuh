@@ -791,9 +791,9 @@ launchFillInternalMasks(const PassTables &t,
                         TopologyBuilderT &builder,
                         cudaStream_t stream) {
     const int64_t numItems = workItems(numLeaves, pass);
-    NANOVDB_SUPPRESS_DEPRECATION_BEGIN // dense masks, deprecated by openvdb#2427, until
-                                       // fvdb-core#881
-                                           fillInternalMasks<Op>
+    // Dense masks, deprecated by openvdb#2427, until fvdb-core#881.
+    NANOVDB_SUPPRESS_DEPRECATION_BEGIN
+    fillInternalMasks<Op>
         <<<itemBlocks(numItems), kThreads, 0, stream>>>(t,
                                                         numItems,
                                                         pass.boxLo,
@@ -860,9 +860,9 @@ buildChunk(const BatchedTopologySource &src,
         topo::packProcessedRoot(tiles[first + i], builder.hostProcessedRoot(i));
     }
     builder.uploadProcessedRoot(stream);
-    NANOVDB_SUPPRESS_DEPRECATION_BEGIN // dense masks, deprecated by openvdb#2427, until
-                                       // fvdb-core#881
-                                           builder.allocateInternalMaskBuffers(stream);
+    // Dense masks, deprecated by openvdb#2427, until fvdb-core#881.
+    NANOVDB_SUPPRESS_DEPRECATION_BEGIN
+    builder.allocateInternalMaskBuffers(stream);
     NANOVDB_SUPPRESS_DEPRECATION_END
 
     // 2. Densified child masks, one launch over the chunk's source leaves.
