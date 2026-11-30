@@ -172,7 +172,10 @@ faceOffset(int face) {
 // collapses toward zero. Only active faces contribute. An inactive face reads as +/-bandWidth and
 // would inflate the slope, pulling a band-edge interface cell toward zero. Restricting the slopes
 // to crossing faces was tried and rejected: it picks oblique, shallow faces and shifted zero
-// crossings by up to 0.9 voxels on a real SDF.
+// crossings by up to 0.9 voxels on a real SDF. Each axis gradient is at most maxSlope (a central
+// difference is the mean of two one-sided ones), so the norm is taken on gradients scaled by
+// 1/maxSlope: squaring a raw difference overflows float32 above ~1.8e19 and would collapse the
+// distance to zero.
 template <typename ScalarT>
 __device__ inline ScalarT
 anchorDenominator(ScalarT phiCenter,
@@ -181,8 +184,8 @@ anchorDenominator(ScalarT phiCenter,
                   ScalarT voxelSize) {
     using nanovdb::math::Abs;
     using nanovdb::math::Max;
-    ScalarT maxSlope          = ScalarT(1e-6) * voxelSize;
-    ScalarT centralGradientSq = ScalarT(0);
+    ScalarT maxSlope = ScalarT(1e-6) * voxelSize;
+    ScalarT axisGradient[3];
     for (int axis = 0; axis < 3; ++axis) {
         const int minusFace = 2 * axis, plusFace = 2 * axis + 1;
         const bool minusActive = faceIndex[minusFace] != 0, plusActive = faceIndex[plusFace] != 0;
@@ -190,13 +193,17 @@ anchorDenominator(ScalarT phiCenter,
             minusActive ? Abs(phiCenter - faceValues[minusFace]) : ScalarT(0);
         const ScalarT forwardDiff = plusActive ? Abs(faceValues[plusFace] - phiCenter) : ScalarT(0);
         maxSlope                  = Max(maxSlope, Max(backwardDiff, forwardDiff));
-        const ScalarT axisGradient =
-            (minusActive && plusActive)
-                ? Abs(faceValues[plusFace] - faceValues[minusFace]) * ScalarT(0.5)
-                : Max(backwardDiff, forwardDiff);
-        centralGradientSq += axisGradient * axisGradient;
+        axisGradient[axis]        = (minusActive && plusActive)
+                                        ? Abs(faceValues[plusFace] - faceValues[minusFace]) * ScalarT(0.5)
+                                        : Max(backwardDiff, forwardDiff);
     }
-    return Max(maxSlope, nanovdb::math::Sqrt(centralGradientSq));
+    const ScalarT inverseMaxSlope = ScalarT(1) / maxSlope;
+    ScalarT scaledGradientSq      = ScalarT(0);
+    for (int axis = 0; axis < 3; ++axis) {
+        const ScalarT scaled = axisGradient[axis] * inverseMaxSlope;
+        scaledGradientSq += scaled * scaled;
+    }
+    return maxSlope * Max(ScalarT(1), nanovdb::math::Sqrt(scaledGradientSq));
 }
 
 // Signed distance from an interface cell's centre to the zero crossing of phi0. The two ends of a
@@ -208,7 +215,12 @@ anchorDenominator(ScalarT phiCenter,
 // exact SDF of a (1,1,1) slab one voxel thick the per-cell rule anchored the medial layer at -0.5
 // instead of -0.2887 and the crossing drifted 0.13 voxels per call; with the shared denominator
 // the slab, the 1-3 voxel rods and oblique planes are all fixed points, and five repeated calls on
-// a sphere move crossings 0.0025 voxels instead of 0.09.
+// a sphere move crossings 0.0025 voxels instead of 0.09. Known gap (#891): a cell with crossing
+// edges to two neighbours of different denominators matches only the steepest one, so a slab
+// thinner than a voxel and off-centre on its single interior layer (e.g. -0.8 < i+j+k < 0.2)
+// still moves its other crossing, 0.09 voxels per call and about 0.3 in total. Taking the max over
+// all crossing neighbours does not help, since the far end cannot see the steep neighbour; a
+// fix needs one more hop of propagation.
 template <typename ScalarT, typename AccessorT>
 __device__ inline ScalarT
 interfaceDistance(const ScalarT *phi0,

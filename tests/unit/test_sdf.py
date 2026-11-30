@@ -432,6 +432,30 @@ class ReinitializeSdfTests(unittest.TestCase):
                 self.assertLess((after[both] - before[both]).abs().max().item(), 5e-3)
                 self.assertEqual(((phi < 0) != (analytic < 0)).sum().item(), 0)
 
+    @unittest.expectedFailure
+    def test_off_centre_subvoxel_slab_is_anchored(self):
+        """Known limitation (#891): a slab thinner than a voxel that is off-centre on its one interior layer drifts.
+
+        For -0.8 < i+j+k < 0.2 the interior layer has crossing edges to layer +1 (D = 1.0) and
+        layer -1 (D = 0.70). It shares its denominator only with its steepest crossing neighbour
+        (+1), so the -1 edge divides by two different denominators and its crossing moves from 0.50
+        to 0.41 voxels in one call, compounding to about 0.3 over repeated calls. The centred slab
+        and slabs with two or more interior layers are fixed points. Remove the decorator once
+        #891 is fixed; an unexpected success fails the run."""
+        size = 15
+        grid = fvdb.Grid.from_dense_axis_aligned_bounds(
+            [size, size, size], [0, 0, 0], [size, size, size], device=self.device
+        )
+        centers = grid.ijk.float() - (size - 1) / 2
+        interior = (centers.abs() <= (size - 1) / 2 - 3).all(dim=1)
+        layer = centers.sum(dim=1)
+        analytic = (torch.maximum(layer - 0.2, -0.8 - layer) / math.sqrt(3.0)).clamp(-3.0, 3.0)
+        before = self._axis_crossings(grid, analytic, interior)
+        phi = grid.reinitialize_sdf(analytic, band=3)
+        after = self._axis_crossings(grid, phi, interior)
+        both = ~torch.isnan(before) & ~torch.isnan(after)
+        self.assertLess((after[both] - before[both]).abs().max().item(), 5e-3)
+
     def test_thin_slab_is_fixed_point(self):
         """A 1- or 2-voxel slab with an exact SDF is unchanged by redistancing (1D-thin is stable)."""
         n = 12
@@ -558,6 +582,19 @@ class ReinitializeSdfTests(unittest.TestCase):
                     for pad in (False, True):
                         with self.assertRaisesRegex(ValueError, "finite values"):
                             grid.rebuild_narrow_band(values, pad=pad)
+
+    def test_huge_finite_values_anchor_interface(self):
+        """A finite float32 step of 2e19 across the interface must not overflow the anchor's gradient norm.
+
+        Squaring the raw 2e19 difference overflows float32, which made the denominator infinite and
+        relaxed both interface cells to 0 instead of +/-vx/2. The norm is now taken on gradients
+        scaled by the largest one-sided slope."""
+        grid = fvdb.Grid.from_dense_axis_aligned_bounds([2, 1, 1], [0, 0, 0], [200, 100, 100], device=self.device)
+        self.assertAlmostEqual(float(grid.voxel_size[0]), 100.0, places=3)
+        field = torch.where(grid.ijk[:, 0] == 0, -1e19, 1e19).to(device=self.device, dtype=torch.float32)
+        phi = grid.reinitialize_sdf(field, band=3, redistance_iters=60)
+        expected = torch.where(field < 0, -50.0, 50.0).to(phi.dtype)
+        self.assertLess((phi - expected).abs().max().item(), 1e-3)
 
     def test_single_sign_field_has_no_surface(self):
         """The surface is a sign change between ACTIVE voxels. An all-negative field (a raw occupancy

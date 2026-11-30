@@ -21,7 +21,8 @@ fVDB Version History
   sweep. The Godunov solve had no steady state there; interface cells now take a Russo-Smereka subcell update
   that anchors the zero crossing where the input placed it. The distance estimate uses the central-difference
   gradient norm so oblique surfaces are not overestimated, and is shared across each crossing edge so one-voxel
-  oblique slabs and rods are fixed points under repeated calls (#796).
+  oblique slabs and rods are fixed points under repeated calls (#796). A slab thinner than a voxel that is
+  off-centre on its single interior voxel layer still drifts up to about 0.3 voxels over repeated calls (#891).
 - **Default changes:** `reinitialize_sdf` and `rebuild_narrow_band` default to `order=1` (the converged result does
   not depend on the RK order) and `redistance_iters <= 0` now means `max(20, 6*band)` instead of
   `max(6, round(2.5*band) + 2)`. The redistance after smoothing uses the same sweep count (#796).

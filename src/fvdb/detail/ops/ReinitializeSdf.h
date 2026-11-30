@@ -42,7 +42,10 @@ enum class SmoothingMode : int32_t {
 ///                    The surface is where the field changes sign between ACTIVE voxels; a grid
 ///                    whose active values are all one sign has no surface and comes back as the
 ///                    constant -/+band*vx. Voxels must be isotropic (a ValueError is raised
-///                    otherwise).
+///                    otherwise). Features thinner than a voxel cannot be resolved: a slab
+///                    thinner than a voxel that is off-centre on its single interior voxel layer
+///                    drifts toward that layer by up to about 0.3 voxels over repeated calls
+///                    (#891).
 /// @param band        Narrow-band half-width in voxels. The field is clamped to [-band*vx, band*vx]
 ///                    each sweep. Inactive neighbours act as a Dirichlet boundary whose value
 ///                    uses the adjacent voxel's frozen sign during redistancing and its current

@@ -1552,6 +1552,10 @@ class Grid:
               ``0`` as a gap). They do not make their neighbours interface cells, but the neighbours'
               Godunov update reads them as a zero level and redistances toward them, and smoothing
               blends them -- prune such voxels first when you can.
+            * Features thinner than a voxel cannot be resolved. With ``smooth=0`` the input's zero
+              crossings are kept for one-voxel slabs and rods, but a slab thinner than a voxel that is
+              off-centre on its single interior voxel layer drifts toward that layer by up to about
+              0.3 voxels over repeated calls, without flipping signs (#891).
             * Voxels must be isotropic (``ValueError`` otherwise). CUDA only; ``float32`` or
               ``float64``.
         """
