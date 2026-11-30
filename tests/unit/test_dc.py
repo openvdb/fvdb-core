@@ -7,6 +7,10 @@ import torch
 
 import fvdb
 
+# Mirrors kMaxChunkVoxels in src/fvdb/detail/ops/DualContour.cu: grids are meshed in chunks of
+# consecutive grids holding at most this many voxels.
+_DC_MAX_CHUNK_VOXELS = 1 << 22
+
 
 def _dense_cube_grid(vx: float, half: int, device: torch.device) -> "fvdb.Grid":
     """A dense (2*half+1)^3 cube grid built by placing one point at each voxel centre."""
@@ -80,7 +84,7 @@ class DualContourTests(unittest.TestCase):
         )
         analytic = (gb.ijk.jdata.float() * vx).norm(dim=1) - self.R
         gb2, phi_b = gb.rebuild_narrow_band(gb.jagged_like(analytic.clamp(-self.bw, self.bw)), band=self.band)
-        vb, fb, nb = gb2.dual_contour(phi_b, iso=0.0)
+        vb, fb, _ = gb2.dual_contour(phi_b, iso=0.0)
         for i, half in enumerate([12, 10]):
             single = fvdb.Grid.from_points(self._cube_points(vx, half), voxel_size=vx)
             a = (single.ijk.float() * vx).norm(dim=1) - self.R
@@ -123,7 +127,7 @@ class DualContourTests(unittest.TestCase):
 
     def test_dc_planar_sdf_is_exact(self):
         """A planar (linear) SDF is the one input with an exact analytic output: QEF reproduces a
-        plane exactly, so each interior vertex must lie on the plane ``n·x = d + iso`` and carry the
+        plane exactly, so each interior vertex must lie on the plane ``n.x = d + iso`` and carry the
         plane normal ``n``, to float precision. The field is the unclamped exact plane SDF (so
         gradients are exact in the interior); vertices near the open mesh boundary are excluded since
         there the central-difference gradient falls back to the centre value (the surface SDF has no
@@ -136,7 +140,7 @@ class DualContourTests(unittest.TestCase):
             t = torch.tensor(components, device=self.device, dtype=torch.float32)
             return t / t.norm()
 
-        # (plane normal n, offset d, iso level) -> surface is the plane  n·x = d + iso
+        # (plane normal n, offset d, iso level) -> surface is the plane  n.x = d + iso
         for n, d, iso in [
             (unit(1.0, 0.0, 0.0), 0.0, 0.0),
             (unit(0.0, 1.0, 0.0), 0.1, 0.0),
@@ -148,15 +152,15 @@ class DualContourTests(unittest.TestCase):
             interior = v.abs().amax(dim=1) < 0.45  # exclude the open boundary (block spans +/-0.6)
             self.assertGreater(int(interior.sum()), 0)
             v, nrm = v[interior], nrm[interior]
-            # each interior vertex lies exactly on the plane n·x = d + iso
+            # each interior vertex lies exactly on the plane n.x = d + iso
             self.assertLess(float((v @ n - (d + iso)).abs().max()), 1e-4)
             # each interior normal equals the constant plane normal
             self.assertTrue(torch.allclose(nrm, n.expand_as(nrm), atol=1e-4))
 
     def test_dc_sphere_radius_and_normals_accurate(self):
-        """For a sphere SDF the surface is analytically ``‖x‖ = R``: DC must place every vertex within
+        """For a sphere SDF the surface is analytically ``|x| = R``: DC must place every vertex within
         a sub-voxel band of that radius, and (the SDF gradient being exactly radial) every normal must
-        point along ``x/‖x‖``."""
+        point along ``x/|x|``."""
         v, _, n = self.mesh_grid.dual_contour(self.phi, iso=0.0)
         radius = v.norm(dim=1)
         self.assertLess(float((radius - self.R).abs().max()), 1.0 * self.vx)
@@ -253,10 +257,12 @@ class DualContourTests(unittest.TestCase):
         self._assert_batch_matches_single(gb, field)
 
     def test_dc_batch_spans_multiple_chunks(self):
-        """Grids are meshed in chunks of at most 2^22 voxels; a batch of three 129^3 grids
-        (~2.1M voxels each) needs one chunk per grid and must still match per-grid meshing."""
+        """Consecutive grids are meshed in chunks holding at most _DC_MAX_CHUNK_VOXELS voxels (a
+        single larger grid forms its own chunk); a batch of three 129^3 grids (~2.1M voxels each)
+        needs one chunk per grid and must still match per-grid meshing."""
         gb, field = self._sphere_batch([64, 64, 64], [2.0, 2.5, 3.0])
-        self.assertGreater(gb.total_voxels, 1 << 22)
+        # no two of the grids fit in one chunk
+        self.assertGreater(gb.num_voxels_at(0) + gb.num_voxels_at(1), _DC_MAX_CHUNK_VOXELS)
         self._assert_batch_matches_single(gb, field)
 
     def test_dc_sliced_batch_view(self):
@@ -265,6 +271,74 @@ class DualContourTests(unittest.TestCase):
         gb, field = self._sphere_batch([8, 12, 6, 10], [0.2, 0.3, 0.15, 0.3])
         view = gb[1:]
         self._assert_batch_matches_single(view, field[1:])
+
+    def test_dc_rejects_invalid_scalars(self):
+        """Out-of-range or non-finite scalar arguments raise instead of being silently clamped or
+        ignored: reduce < 1, adaptivity outside [0, 1.5] (or NaN), and a non-finite iso."""
+        for kwargs, pattern in [
+            ({"reduce": 0}, "reduce"),
+            ({"reduce": -3}, "reduce"),
+            ({"adaptivity": -0.1}, "adaptivity"),
+            ({"adaptivity": 1.6}, "adaptivity"),
+            ({"adaptivity": float("nan")}, "adaptivity"),
+            ({"iso": float("nan")}, "iso"),
+            ({"iso": float("inf")}, "iso"),
+            ({"iso": 1e39}, "iso"),  # finite as a double, inf as the float32 the kernels compare in
+        ]:
+            with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, pattern):
+                self.mesh_grid.dual_contour(self.phi, **kwargs)
+        # the range endpoints are accepted
+        self.mesh_grid.dual_contour(self.phi, adaptivity=1.5)
+        self.mesh_grid.dual_contour(self.phi, adaptivity=0.0, reduce=1)
+
+    def test_dc_rejects_non_finite_field(self):
+        """A NaN or inf in the field raises (it would otherwise silently classify as outside)."""
+        for bad in (float("nan"), float("inf")):
+            phi = self.phi.clone()
+            phi[0] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "finite"):
+                self.mesh_grid.dual_contour(phi)
+
+    def test_dc_rejects_multi_column_field(self):
+        """A field whose jdata has more than one column raises, even when its total element count
+        equals the voxel count (it would otherwise be flattened and paired with the wrong voxels)."""
+        rng = torch.arange(4, device=self.device)
+        ijk = torch.stack(torch.meshgrid(rng, rng, rng, indexing="ij"), dim=-1).reshape(-1, 3)
+        grid = fvdb.Grid.from_ijk(ijk.int(), voxel_size=self.vx)
+        n = grid.num_voxels  # 64: even, so an (n/2, 2) field has exactly n elements
+        with self.assertRaisesRegex(ValueError, "scalar field"):
+            grid.dual_contour(torch.zeros(n // 2, 2, device=self.device))
+        grid.dual_contour(torch.zeros(n, 1, device=self.device))  # (N, 1) is accepted
+
+    def test_dc_rejects_mismatched_field_offsets(self):
+        """A batch field with the right total and list count but a different per-grid split raises
+        (it would otherwise be meshed against the wrong grid's voxels)."""
+        gb, field = self._sphere_batch([12, 10], [0.3, 0.3])
+        n0 = gb.num_voxels_at(0)
+        n1 = gb.num_voxels_at(1)
+        self.assertNotEqual(n0, n1)
+        data = field.jdata
+        swapped = fvdb.JaggedTensor([data[:n1], data[n1:]])
+        self.assertEqual(swapped.jdata.shape[0], n0 + n1)
+        with self.assertRaisesRegex(ValueError, "offsets"):
+            fvdb.functional.dual_contour_batch(gb, swapped)
+
+    def test_dc_decimation_rejects_overflowing_key_range(self):
+        """Decimation packs per-grid cluster keys into int64 over the grid's surface-cell bounding
+        box; a surface spanning ~2M voxels per axis would overflow them, so decimating it raises
+        rather than silently merging distant cells. Meshing it without decimation still works."""
+        rng = torch.arange(-6, 7, device=self.device)
+        cube = torch.stack(torch.meshgrid(rng, rng, rng, indexing="ij"), dim=-1).reshape(-1, 3)
+        far = 2_000_000
+        grid = fvdb.Grid.from_ijk(torch.cat([cube, cube + far]).int(), voxel_size=1.0)
+        ijk = grid.ijk.float()
+        centre = torch.where((ijk > far / 2).all(dim=1, keepdim=True), float(far), 0.0)
+        phi = ((ijk - centre).norm(dim=1) - 4.0).clamp(-3.0, 3.0)
+        v, f, _ = grid.dual_contour(phi)
+        self.assertGreater(v.shape[0], 0)
+        self.assertGreater(f.shape[0], 0)
+        with self.assertRaisesRegex(ValueError, "decimation"):
+            grid.dual_contour(phi, reduce=2)
 
     def _cube_points(self, vx: float, half: int) -> torch.Tensor:
         rng = torch.arange(-half, half + 1, device=self.device, dtype=torch.float32)

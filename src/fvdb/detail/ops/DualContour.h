@@ -26,9 +26,10 @@ namespace ops {
 /// (@p reduce / @p adaptivity) contracts the connectivity onto fewer vertices.
 /// Requires a >= ~3-voxel band for a watertight result.
 ///
-/// The grids of the batch are meshed together (in chunks of consecutive grids of up to 2^22 active
-/// voxels), so the host synchronizations and kernel launches are a small constant per chunk rather
-/// than per grid. Each grid's output is the same as meshing that grid alone: bitwise without
+/// The grids of the batch are meshed together in chunks of consecutive grids of up to 2^22 active
+/// voxels (a single grid larger than that forms its own chunk), so the host synchronizations and
+/// kernel launches are a small constant per chunk rather than per grid, plus one sync per call to
+/// validate the field. Each grid's output is the same as meshing that grid alone: bitwise without
 /// decimation; with decimation, clusters never span grids, and only the order of the double-atomic
 /// cluster sums differs.
 ///
@@ -39,14 +40,16 @@ namespace ops {
 ///       approximate.
 ///
 /// @param batchHdl    Grid batch defining the sparse topology.
-/// @param field       Per-voxel signed field: a floating-point JaggedTensor of shape [B, -1].
-/// @param iso         Isovalue of the surface to extract.
+/// @param field       Per-voxel signed field: a finite floating-point JaggedTensor of shape [B, -1]
+///                    (jdata (N,) or (N, 1)) whose offsets match the grid's voxel offsets.
+/// @param iso         Isovalue of the surface to extract; must be finite as a float32.
 /// @param reduce      Uniform F x F x F cluster-collapse decimation block size. reduce=1 is full
 ///                    resolution only when adaptivity==0; when adaptivity>0 it instead sets the
-///                    coarse-block size for the adaptive collapse (defaulting to 8 when reduce<=1).
-/// @param adaptivity  Curvature-adaptive decimation in [0, 1.5] (0 = off). When >0, flat blocks are
-///                    collapsed while features keep full detail -- so the mesh is simplified even
-///                    at reduce=1.
+///                    coarse-block size for the adaptive collapse (defaulting to 8 when reduce==1).
+///                    Must be >= 1.
+/// @param adaptivity  Curvature-adaptive decimation in [0, 1.5] (0 = off; values outside the range,
+///                    or NaN, throw). When >0, flat blocks are collapsed while features keep full
+///                    detail -- so the mesh is simplified even at reduce=1.
 /// @return A (vertices, faces, normals) tuple, each jagged over the grid batch: vertices and
 ///         normals are float32 JaggedTensors of shape [B, -1, 3] and faces is an int64 JaggedTensor
 ///         of shape [B, -1, 3]. faces holds grid-local triangle vertex indices; normals is the

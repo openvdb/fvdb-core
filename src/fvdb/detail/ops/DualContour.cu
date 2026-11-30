@@ -4,8 +4,8 @@
 // Dual-contouring (DC + QEF) mesher: meshes an OnIndex grid carrying a narrow-band SDF into a
 // triangle mesh, with QEF vertex placement and optional cluster-collapse decimation. The 3x3x3 box
 // stencil is gathered once per voxel via the NanoVDB VoxelBlockManager. The whole batch is meshed
-// together (in chunks of consecutive grids bounded by kMaxChunkVoxels), so the number of host
-// synchronizations and kernel launches does not grow with the number of grids.
+// together in chunks of consecutive grids (bounded by kMaxChunkVoxels), so the host
+// synchronizations and kernel launches are a small constant per chunk rather than per grid.
 //
 // This follows the dual-contouring approach of OpenVDB's tools/VolumeToMesh.h, but places vertices
 // by minimising a quadratic error function (classic DC) rather than averaging the edge crossings
@@ -46,7 +46,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 namespace fvdb {
@@ -71,6 +74,14 @@ static constexpr int kBlockWidth     = VbmCache::kBlockWidth;
 // value indices are int32, so a chunk must also stay below 2^31 voxels.
 static constexpr int64_t kMaxChunkVoxels = int64_t(1) << 22;
 
+// Tikhonov weight lambda added to the QEF normal matrix (A + lambda I) by both vertex solvers
+// (placeQefVerticesKernel and clusterSolveKernel); see placeQefVerticesKernel.
+static constexpr double kQefTikhonovLambda = 0.05;
+
+// CUDA warp width for surfaceBoundsKernel's warp reduction (this op is CUDA-only; c10's
+// C10_WARP_SIZE is not a host-side compile-time constant).
+static constexpr int kWarpSize = 32;
+
 // Per-grid decimation-key parameters, one row of int64 per grid in the batch (see
 // buildGridKeyParams): the grid's surface-cell coord minimum (the key origin), its key-space spans,
 // and the base of its key range, so that cluster keys of different grids never collide.
@@ -90,18 +101,18 @@ enum GridKeyParam : int {
 /// @brief Compile-time description of the 3x3x3 box stencil used by the mesher.
 ///
 /// A box-stencil neighbour is addressed by a spoke index in [0,27):
-/// `spoke = (di+1)*9 + (dj+1)*3 + (dk+1)`; the centre (the voxel itself) is spoke 13. The mesher
-/// only touches a subset of the 27 spokes (8 cube corners, 6 faces, 3 connectivity fans), so the
-/// gather emits just those `numColumns` columns. All of this is static, so it is computed once at
-/// compile time into `kGeometry` and passed by value into the kernels (no `__constant__` /
-/// per-call setup).
+/// `spoke = (di+1)*9 + (dj+1)*3 + (dk+1)`; the centre (the voxel itself) is spoke 13
+/// (kCenterSpoke). The mesher only touches a subset of the 27 spokes (8 cube corners, 6 faces, 3
+/// connectivity fans), so the gather emits just those `numColumns` columns. All of this is static,
+/// so it is computed once at compile time into `kGeometry` and passed by value into the kernels (no
+/// `__constant__` / per-call setup).
 struct BoxStencilGeometry {
     int numColumns{0};
     int usedSpokes[27]{};      // the `numColumns` gathered spokes (sorted, unique)
     int cornerColumn[8]{};     // column of each cube corner in the gathered (numVoxels,numColumns)
                                // table
     int faceColumn[6]{};       // column of each face neighbour (-x,+x,-y,+y,-z,+z)
-    int centerColumn{0};       // column of spoke 13 (the voxel itself)
+    int centerColumn{0};       // column of kCenterSpoke (the voxel itself)
     int fanForwardColumn[3]{}; // forward-edge spoke column for the x/y/z minimal edges
     int fanColumn[3][4]{};     // the 4 surrounding-cell spoke columns per edge fan
     int edgeCornerA[12]{};     // the 12 cube edges as corner-index pairs (A,B)
@@ -115,6 +126,8 @@ constexpr int
 spokeIndex(int di, int dj, int dk) {
     return (di + 1) * 9 + (dj + 1) * 3 + (dk + 1);
 }
+
+static constexpr int kCenterSpoke = spokeIndex(0, 0, 0); // the voxel itself (spoke 13)
 
 /// @brief Column of `spoke` within the sorted-unique `usedSpokes[0..numColumns)`, or -1 if absent.
 /// Binary search (std::lower_bound is constexpr in C++20) since usedSpokes is sorted.
@@ -161,9 +174,9 @@ makeBoxStencilGeometry() {
     geometry.faceSpoke[5]    = spokeIndex(0, 0, 1);
     const int fanForward[3]  = {spokeIndex(1, 0, 0), spokeIndex(0, 1, 0), spokeIndex(0, 0, 1)};
     const int fanSpoke[3][4] = {
-        {13, spokeIndex(0, 0, -1), spokeIndex(0, -1, -1), spokeIndex(0, -1, 0)},
-        {13, spokeIndex(0, 0, -1), spokeIndex(-1, 0, -1), spokeIndex(-1, 0, 0)},
-        {13, spokeIndex(0, -1, 0), spokeIndex(-1, -1, 0), spokeIndex(-1, 0, 0)}};
+        {kCenterSpoke, spokeIndex(0, 0, -1), spokeIndex(0, -1, -1), spokeIndex(0, -1, 0)},
+        {kCenterSpoke, spokeIndex(0, 0, -1), spokeIndex(-1, 0, -1), spokeIndex(-1, 0, 0)},
+        {kCenterSpoke, spokeIndex(0, -1, 0), spokeIndex(-1, -1, 0), spokeIndex(-1, 0, 0)}};
 
     // sorted-unique union of all touched spokes -> usedSpokes[0..numColumns)
     int allSpokes[64]{};
@@ -192,7 +205,7 @@ makeBoxStencilGeometry() {
         geometry.faceColumn[face] =
             columnOfSpoke(geometry.usedSpokes, numColumns, geometry.faceSpoke[face]);
     }
-    geometry.centerColumn = columnOfSpoke(geometry.usedSpokes, numColumns, 13);
+    geometry.centerColumn = columnOfSpoke(geometry.usedSpokes, numColumns, kCenterSpoke);
     for (int dir = 0; dir < 3; ++dir) {
         geometry.fanForwardColumn[dir] =
             columnOfSpoke(geometry.usedSpokes, numColumns, fanForward[dir]);
@@ -205,6 +218,26 @@ makeBoxStencilGeometry() {
 }
 
 static constexpr BoxStencilGeometry kGeometry = makeBoxStencilGeometry();
+
+/// @brief True iff every column the kernels index the neighbour table with was found among the
+/// used spokes (columnOfSpoke returns -1 for an absent spoke, which would index out of bounds).
+constexpr bool
+allColumnsPresent(const BoxStencilGeometry &geometry) {
+    bool ok = geometry.centerColumn >= 0;
+    for (int i = 0; i < 8; ++i)
+        ok = ok && geometry.cornerColumn[i] >= 0;
+    for (int i = 0; i < 6; ++i)
+        ok = ok && geometry.faceColumn[i] >= 0;
+    for (int dir = 0; dir < 3; ++dir) {
+        ok = ok && geometry.fanForwardColumn[dir] >= 0;
+        for (int i = 0; i < 4; ++i)
+            ok = ok && geometry.fanColumn[dir][i] >= 0;
+    }
+    return ok;
+}
+static_assert(allColumnsPresent(kGeometry), "a box-stencil column is missing from usedSpokes");
+static_assert(kGeometry.numColumns == 14,
+              "the ~89 bytes/voxel scratch estimate (see kMaxChunkVoxels) assumes 14 columns");
 
 /// @brief Solve a symmetric 3x3 SPD system A x = b (A given by its 6 unique entries) via Cramer's
 /// rule.
@@ -275,8 +308,9 @@ gatherFusedKernel(const BatchVbm vbm,
         int(threadIdx.x),
         leafIndex,
         voxelOffset);
-    if (leafIndex == VoxelBlockManagerT::UnusedLeafIndex)
-        return; // defensive; the voxelCount guard above makes this unreachable
+    // the voxelCount guard above makes an unused slot unreachable; returning here instead would
+    // leave this slot's outputs (surfaceFlag included) uninitialised
+    CUDA_KERNEL_ASSERT(leafIndex != VoxelBlockManagerT::UnusedLeafIndex);
     // grid-local value indices (1-based, 0 = inactive); slotOf maps one to its chunk-wide slot
     // (0 = background) as it is read
     uint64_t stencil[27];
@@ -287,7 +321,7 @@ gatherFusedKernel(const BatchVbm vbm,
         const uint64_t valueIndex = stencil[spoke];
         return valueIndex ? int64_t(valueIndex) + slotBase : 0;
     };
-    const int64_t centerIndex = slotOf(13); // this voxel's slot (>= 1)
+    const int64_t centerIndex = slotOf(kCenterSpoke); // this voxel's slot (>= 1)
     const int numColumns      = geometry.numColumns;
 
     for (int column = 0; column < numColumns; ++column) {
@@ -467,7 +501,7 @@ placeQefVerticesKernel(const int32_t *surfaceCells,
     } else {
         // Solve the normal equations re-centred on the crossing centroid c (much better
         // conditioned): with y = x - c,  (A + lambda I) y = b - A c = normalRhs - A.centroid, then
-        // x = c + y. The lambda = 0.05 Tikhonov term keeps the system solvable when A is
+        // x = c + y. The lambda = kQefTikhonovLambda term keeps the system solvable when A is
         // rank-deficient (flat cells or too few independent normals leave the surface position
         // underconstrained) and nudges those free directions gently back toward the centroid.
         double matTimesCentroid[3] = {
@@ -480,12 +514,12 @@ placeQefVerticesKernel(const int32_t *surfaceCells,
         double rhs[3]               = {normalRhs[0] - matTimesCentroid[0],
                                        normalRhs[1] - matTimesCentroid[1],
                                        normalRhs[2] - matTimesCentroid[2]};
-        double regularizedMatrix[6] = {normalMatrix[0] + 0.05,
+        double regularizedMatrix[6] = {normalMatrix[0] + kQefTikhonovLambda,
                                        normalMatrix[1],
                                        normalMatrix[2],
-                                       normalMatrix[3] + 0.05,
+                                       normalMatrix[3] + kQefTikhonovLambda,
                                        normalMatrix[4],
-                                       normalMatrix[5] + 0.05};
+                                       normalMatrix[5] + kQefTikhonovLambda};
         double solution[3];
         solveSymmetric3x3(regularizedMatrix, rhs, solution);
         // x = centroid + y, clamped into the unit cell so the vertex never leaves its own cell
@@ -650,10 +684,12 @@ orientTrianglesKernel(int64_t numTriangles,
     const int32_t i0 = triangles[face * 3 + 0], i1 = triangles[face * 3 + 1],
                   i2 = triangles[face * 3 + 2];
     auto vertex      = [&](int32_t i) {
-        return Vec3f(vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2]);
+        const int64_t base = int64_t(i) * 3;
+        return Vec3f(vertices[base], vertices[base + 1], vertices[base + 2]);
     };
     auto normal = [&](int32_t i) {
-        return Vec3f(refNormal[i * 3], refNormal[i * 3 + 1], refNormal[i * 3 + 2]);
+        const int64_t base = int64_t(i) * 3;
+        return Vec3f(refNormal[base], refNormal[base + 1], refNormal[base + 2]);
     };
     const Vec3f p0         = vertex(i0);
     const Vec3f faceNormal = (vertex(i1) - p0).cross(vertex(i2) - p0);
@@ -835,8 +871,8 @@ clusterQefAccumKernel(const int32_t *surfaceCells,
     int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= numSurfaceCells)
         return;
-    int32_t cellValueIndex = surfaceCells[i];
-    int clusterId          = clusterIds[i];
+    int32_t cellValueIndex  = surfaceCells[i];
+    const int64_t clusterId = clusterIds[i]; // widened: clusterId * 6 can exceed int32
     float cornerSdf[8], cornerGradient[8][3];
     loadCellCorners(
         cellValueIndex, neighborTable, sdf, gradient, geometry, cornerSdf, cornerGradient);
@@ -885,10 +921,10 @@ clusterQefAccumKernel(const int32_t *surfaceCells,
     gpuAtomicAddNoReturn(&crossingCount[clusterId], (double)numCrossings);
 }
 
-/// @brief Solve one vertex per cluster from its accumulated QEF -- same centroid re-centring + 0.05
-/// Tikhonov regularisation as placeQefVerticesKernel -- clamp it within +/- blockSize of the
-/// cluster centroid, then write the world-space vertex and its reference normal (the summed cluster
-/// normal).
+/// @brief Solve one vertex per cluster from its accumulated QEF -- same centroid re-centring +
+/// kQefTikhonovLambda regularisation as placeQefVerticesKernel -- clamp it within +/- blockSize of
+/// the cluster centroid, then write the world-space vertex and its reference normal (the summed
+/// cluster normal).
 __global__ void
 clusterSolveKernel(int64_t numClusters,
                    const int32_t *clusterGrid,
@@ -909,15 +945,15 @@ clusterSolveKernel(int64_t numClusters,
     double crossingCentroid[3]  = {crossingSum[clusterId * 3 + 0] * invCount,
                                    crossingSum[clusterId * 3 + 1] * invCount,
                                    crossingSum[clusterId * 3 + 2] * invCount};
-    double regularizedMatrix[6] = {normalMatrix[clusterId * 6 + 0] + 0.05,
+    double regularizedMatrix[6] = {normalMatrix[clusterId * 6 + 0] + kQefTikhonovLambda,
                                    normalMatrix[clusterId * 6 + 1],
                                    normalMatrix[clusterId * 6 + 2],
-                                   normalMatrix[clusterId * 6 + 3] + 0.05,
+                                   normalMatrix[clusterId * 6 + 3] + kQefTikhonovLambda,
                                    normalMatrix[clusterId * 6 + 4],
-                                   normalMatrix[clusterId * 6 + 5] + 0.05};
-    double rhs[3]               = {normalRhs[clusterId * 3 + 0] + 0.05 * crossingCentroid[0],
-                                   normalRhs[clusterId * 3 + 1] + 0.05 * crossingCentroid[1],
-                                   normalRhs[clusterId * 3 + 2] + 0.05 * crossingCentroid[2]};
+                                   normalMatrix[clusterId * 6 + 5] + kQefTikhonovLambda};
+    double rhs[3] = {normalRhs[clusterId * 3 + 0] + kQefTikhonovLambda * crossingCentroid[0],
+                     normalRhs[clusterId * 3 + 1] + kQefTikhonovLambda * crossingCentroid[1],
+                     normalRhs[clusterId * 3 + 2] + kQefTikhonovLambda * crossingCentroid[2]};
     double solution[3];
     solveSymmetric3x3(regularizedMatrix, rhs, solution);
     for (int axis = 0; axis < 3; ++axis)
@@ -939,12 +975,12 @@ clusterSolveKernel(int64_t numClusters,
 }
 
 /// @brief Per-grid bounds of the surface-cell coords: bounds[g] = [min x,y,z, max x,y,z] over grid
-/// g's surface cells (initialised to +/-INT32_MAX by the caller). Surface cells come ordered by
-/// slot and hence grouped by grid, so almost every warp holds a single grid: such a warp reduces
-/// in registers and issues one atomic per bound, instead of 32 atomics contending on the same six
-/// words (a warp straddling two grids, or the partial last warp, falls back to per-thread
-/// atomics).
-static_assert(DEFAULT_BLOCK_DIM % 32 == 0, "surfaceBoundsKernel reduces whole warps");
+/// g's surface cells (initialised to INT32_MAX / INT32_MIN by the caller). Surface cells come
+/// ordered by slot and hence grouped by grid, so almost every warp holds a single grid: such a warp
+/// reduces in registers and issues one atomic per bound, instead of kWarpSize atomics contending on
+/// the same six words (a warp straddling two grids, or the partial last warp, falls back to
+/// per-thread atomics).
+static_assert(DEFAULT_BLOCK_DIM % kWarpSize == 0, "surfaceBoundsKernel reduces whole warps");
 
 __global__ void
 surfaceBoundsKernel(const int32_t *surfaceCells,
@@ -963,19 +999,21 @@ surfaceBoundsKernel(const int32_t *surfaceCells,
         lo[axis] = hi[axis] = voxelCoord[cell * 3 + axis];
     int32_t *gridBounds = bounds + int64_t(grid) * 6;
     // every lane of a warp whose last index is in range got past the early return above (the
-    // launch's block size is a multiple of 32), so the warp can synchronize as a whole
+    // launch's block size is a multiple of kWarpSize), so the warp can synchronize as a whole
+    static_assert(kWarpSize == 32, "kFullMask covers a 32-lane warp");
     constexpr unsigned kFullMask = 0xffffffffu;
-    const bool fullWarp          = (i - (threadIdx.x & 31)) + 32 <= numSurfaceCells;
+    const int lane               = int(threadIdx.x) & (kWarpSize - 1);
+    const bool fullWarp          = (i - lane) + kWarpSize <= numSurfaceCells;
     if (fullWarp && __all_sync(kFullMask, grid == __shfl_sync(kFullMask, grid, 0))) {
 #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
+        for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
 #pragma unroll
             for (int axis = 0; axis < 3; ++axis) {
                 lo[axis] = min(lo[axis], __shfl_xor_sync(kFullMask, lo[axis], offset));
                 hi[axis] = max(hi[axis], __shfl_xor_sync(kFullMask, hi[axis], offset));
             }
         }
-        if ((threadIdx.x & 31) != 0)
+        if (lane != 0)
             return;
     }
 #pragma unroll
@@ -1014,6 +1052,11 @@ struct ScratchOptions {
 /// was meshed on its own; the key bases then give each grid a disjoint range of
 /// 2 * kKeyFineCount keys (fine keys, then the adaptive pass's coarse keys). Grids without surface
 /// cells get empty spans and an empty key range.
+///
+/// The keys are packed into int64, so the total key range must stay below 2^63. `keyOverflow` is
+/// set to a device bool that is true when it may not (checked in double against 2^62, leaving
+/// headroom for rounding). Overflowed keys only mis-merge clusters (the dense relabels keep every
+/// cluster id in range), so the caller reads the flag back with its next host sync and throws then.
 static torch::Tensor
 buildGridKeyParams(const int32_t *surfaceCells,
                    const int32_t *surfaceGrid,
@@ -1021,7 +1064,8 @@ buildGridKeyParams(const int32_t *surfaceCells,
                    const int32_t *voxelCoord,
                    int64_t numGrids,
                    cudaStream_t stream,
-                   const ScratchOptions &opts) {
+                   const ScratchOptions &opts,
+                   torch::Tensor &keyOverflow) {
     // per-grid [min x, min y, min z, max x, max y, max z] of the surface-cell coords
     torch::Tensor bounds = torch::empty({numGrids, 6}, opts.i32);
     bounds.narrow(1, 0, 3).fill_(std::numeric_limits<int32_t>::max());
@@ -1039,6 +1083,7 @@ buildGridKeyParams(const int32_t *surfaceCells,
     const torch::Tensor fineCount = span.prod(1);
     const torch::Tensor keyRange  = 2 * fineCount;
     const torch::Tensor keyBase   = torch::cumsum(keyRange, 0) - keyRange; // exclusive prefix sum
+    keyOverflow = span.to(torch::kFloat64).prod(1).sum().mul(2.0).ge(std::ldexp(1.0, 62));
     return torch::stack({lo.select(1, 0),
                          lo.select(1, 1),
                          lo.select(1, 2),
@@ -1146,7 +1191,7 @@ meshChunk(const GridBatchData &batchHdl,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     // compact surface cells: torch::nonzero returns the set slots in ascending order, giving a
-    // stable vertex order grouped by grid (== the source's copy_if over a counting iterator).
+    // stable vertex order grouped by grid.
     torch::Tensor surfaceCellsLong = torch::nonzero(surfaceFlagBuf).flatten(); // host sync
     const int64_t numSurfaceCells  = surfaceCellsLong.size(0);
     if (numSurfaceCells == 0)
@@ -1168,10 +1213,11 @@ meshChunk(const GridBatchData &batchHdl,
     const GridBatchData::Accessor batchAcc = batchHdl.deviceAccessor();
 
     torch::Tensor cellVertexBuf = torch::full({valueCount}, -1, opts.i32);
-    int32_t *cellVertex         = cellVertexBuf.data_ptr<int32_t>();
+    const int32_t *cellVertex   = cellVertexBuf.data_ptr<int32_t>();
 
     int64_t numVertices = 0;
     torch::Tensor vertexBuf, refNormalBuf, vertexGrid;
+    torch::Tensor keyOverflow; // decimation only: device bool, read back with the triangle count
     if (!decimate) {
         numVertices = numSurfaceCells;
         vertexGrid  = surfaceGridLong;
@@ -1200,11 +1246,17 @@ meshChunk(const GridBatchData &batchHdl,
         // adaptive path (adaptivity > 0, reduce left at its default) groups cells into 8^3 coarse
         // blocks: a flat block collapses to one vertex while feature blocks stay full resolution,
         // so 8 sets only how coarse the *flat* regions become.
-        const int blockSize = (adaptivity > 0.0 && reduce <= 1) ? 8 : std::max(1, reduce);
+        const int blockSize = (adaptivity > 0.0 && reduce == 1) ? 8 : reduce;
         // per-grid key origins/spans/bases from the surface-cell coords, on the device
-        torch::Tensor gridKeyParamsBuf = buildGridKeyParams(
-            surfaceCells, surfaceGrid, numSurfaceCells, voxelCoord, numGrids, stream, opts);
-        const int64_t *gridKeyParams = gridKeyParamsBuf.data_ptr<int64_t>();
+        torch::Tensor gridKeyParamsBuf = buildGridKeyParams(surfaceCells,
+                                                            surfaceGrid,
+                                                            numSurfaceCells,
+                                                            voxelCoord,
+                                                            numGrids,
+                                                            stream,
+                                                            opts,
+                                                            keyOverflow);
+        const int64_t *gridKeyParams   = gridKeyParamsBuf.data_ptr<int64_t>();
 
         torch::Tensor clusterKeyBuf = torch::empty({numSurfaceCells}, opts.i64);
         auto *clusterKeys = reinterpret_cast<long long *>(clusterKeyBuf.data_ptr<int64_t>());
@@ -1270,8 +1322,8 @@ meshChunk(const GridBatchData &batchHdl,
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             clusterIdBuf = denseRelabel(clusterKeyBuf, numClusters);
         }
-        int32_t *clusterIds = clusterIdBuf.data_ptr<int32_t>();
-        numVertices         = numClusters;
+        const int32_t *clusterIds = clusterIdBuf.data_ptr<int32_t>();
+        numVertices               = numClusters;
         // cellVertex[surfaceCells[i]] = clusterIds[i] (background slots stay -1).
         cellVertexBuf.index_put_({surfaceCellsLong}, clusterIdBuf);
         if (numClusters == 0)
@@ -1342,8 +1394,22 @@ meshChunk(const GridBatchData &batchHdl,
                                      iso,
                                      triangleCountBuf.data_ptr<int64_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    torch::Tensor triangleOffsetBuf = torch::cumsum(triangleCountBuf, 0);    // inclusive prefix sum
-    const int64_t numTriangles      = triangleOffsetBuf[-1].item<int64_t>(); // host sync
+    torch::Tensor triangleOffsetBuf = torch::cumsum(triangleCountBuf, 0); // inclusive prefix sum
+    int64_t numTriangles            = 0;
+    if (keyOverflow.defined()) { // one host sync for the triangle count and the key-range check
+        const torch::Tensor readback =
+            torch::stack({triangleOffsetBuf[-1], keyOverflow.to(torch::kInt64)}).cpu();
+        TORCH_CHECK_VALUE(readback[1].item<int64_t>() == 0,
+                          "dual_contour: the surface of the grids ",
+                          gridBegin,
+                          "..",
+                          gridEnd - 1,
+                          " spans too many voxels for int64 decimation cluster keys; mesh "
+                          "without decimation (reduce=1, adaptivity=0) or split the grid");
+        numTriangles = readback[0].item<int64_t>();
+    } else {
+        numTriangles = triangleOffsetBuf[-1].item<int64_t>(); // host sync
+    }
     if (numTriangles == 0 || numVertices == 0)
         return emptyChunk();
     triangleOffsetBuf    = torch::roll(triangleOffsetBuf, {1}); // shift -> exclusive prefix sum
@@ -1403,7 +1469,10 @@ meshChunk(const GridBatchData &batchHdl,
         mesh.triangles =
             chunkTriangles - gridVertexBase.index_select(0, mesh.triangleGrid).unsqueeze(1);
     }
-    TORCH_INTERNAL_ASSERT(mesh.vertices.size(0) == numOutVertices);
+    TORCH_INTERNAL_ASSERT(
+        mesh.vertices.size(0) == numOutVertices && mesh.normals.size(0) == numOutVertices &&
+        mesh.vertexGrid.size(0) == numOutVertices && mesh.triangles.size(0) == numTriangles &&
+        mesh.triangleGrid.size(0) == numTriangles);
     return mesh;
 }
 
@@ -1419,14 +1488,23 @@ dualContour(const GridBatchData &batchHdl,
         field.ldim() == 1,
         "Expected field to have 1 list dimension (a single list of per-voxel values)");
     TORCH_CHECK_TYPE(field.is_floating_point(), "field must have a floating point type");
+    const torch::Tensor &data = field.jdata();
+    TORCH_CHECK_VALUE(data.dim() == 1 || (data.dim() == 2 && data.size(1) == 1),
+                      "field must be a scalar field with shape (N,) or (N, 1), got ",
+                      data.sizes());
     TORCH_CHECK_VALUE(field.numel() == batchHdl.totalVoxels(),
                       "field value count does not match the number of voxels in the grid");
     TORCH_CHECK_VALUE(field.num_outer_lists() == batchHdl.batchSize(),
                       "field batch size does not match the grid batch size");
+    // the kernels compare in float32, so iso must be finite as a float
+    TORCH_CHECK_VALUE(
+        std::isfinite(static_cast<float>(iso)), "iso must be a finite float32 value, got ", iso);
+    TORCH_CHECK_VALUE(reduce >= 1, "reduce must be >= 1, got ", reduce);
+    // (a NaN adaptivity fails both comparisons)
+    TORCH_CHECK_VALUE(
+        adaptivity >= 0.0 && adaptivity <= 1.5, "adaptivity must be in [0, 1.5], got ", adaptivity);
     batchHdl.checkDevice(field);
     TORCH_CHECK(field.device().is_cuda(), "dual_contour currently requires a CUDA device");
-    adaptivity = std::clamp(adaptivity, 0.0, 1.5); // beyond 1.5 the flatness bar saturates
-    reduce     = std::max(1, reduce);
 
     const auto device = field.device();
     c10::cuda::CUDAGuard deviceGuard(device);
@@ -1434,6 +1512,19 @@ dualContour(const GridBatchData &batchHdl,
     ScratchOptions opts(device);
 
     torch::Tensor fieldData = field.jdata().contiguous();
+    // the field must be split per grid exactly as the grid's voxels are (the chunks slice it by the
+    // grid's voxel offsets), and finite (a NaN would classify as outside). One host sync for both.
+    const torch::Tensor &voxelOffsets = batchHdl.voxelOffsets();
+    TORCH_CHECK_VALUE(field.joffsets().size(0) == voxelOffsets.size(0),
+                      "field offsets do not match the grid's voxel offsets");
+    const torch::Tensor fieldChecks =
+        torch::stack({field.joffsets().eq(voxelOffsets).all(), torch::isfinite(fieldData).all()})
+            .cpu();
+    TORCH_CHECK_VALUE(fieldChecks[0].item<bool>(),
+                      "field offsets do not match the grid's voxel offsets (each grid's list must "
+                      "hold one value per voxel of that grid)");
+    TORCH_CHECK_VALUE(fieldChecks[1].item<bool>(),
+                      "field must contain only finite values; leave no-data voxels inactive");
     if (fieldData.dim() != 1)
         fieldData = fieldData.view({-1});
     if (fieldData.scalar_type() != torch::kFloat32)

@@ -1069,13 +1069,15 @@ class GridBatch:
 
         Places one vertex per surface cell via quadratic-error-function minimization (sharp-feature
         preserving), with optional cluster-collapse decimation. Needs a narrow-band SDF with a
-        >= ~3-voxel band for a watertight result (e.g. from :meth:`rebuild_narrow_band`).
+        >= ~3-voxel band for a watertight result (e.g. from :meth:`rebuild_narrow_band`). CUDA only.
+        Vertex placement and normals are computed in index space, so they are exact for isotropic voxel
+        sizes and approximate for strongly anisotropic ones.
 
         Args:
-            field (JaggedTensor): Per-voxel signed distance values.
+            field (JaggedTensor): Per-voxel signed distance values, finite and jagged like the grid's voxels (one value per voxel).
             iso (float): Isovalue at which to extract the surface.
-            reduce (int): Uniform ``F x F x F`` cluster-collapse decimation block size. ``reduce=1`` is full detail only when ``adaptivity == 0``; when ``adaptivity > 0`` it instead sets the coarse-block size for the adaptive collapse (default ``8`` when ``reduce <= 1``).
-            adaptivity (float): Curvature-adaptive decimation in ``[0, 1.5]`` (``0`` = off). When ``> 0``, flat blocks are collapsed while features keep full detail, so the mesh is simplified even at ``reduce=1``.
+            reduce (int): Uniform ``F x F x F`` cluster-collapse decimation block size. ``reduce=1`` is full detail only when ``adaptivity == 0``; when ``adaptivity > 0`` it instead sets the coarse-block size for the adaptive collapse (default ``8`` when ``reduce == 1``). Must be ``>= 1``.
+            adaptivity (float): Curvature-adaptive decimation in ``[0, 1.5]`` (``0`` = off; values outside the range raise). When ``> 0``, flat blocks are collapsed while features keep full detail, so the mesh is simplified even at ``reduce=1``.
 
         Returns:
             vertices (JaggedTensor): Mesh vertex positions, shape ``(batch_size, -1, 3)``.
@@ -1161,7 +1163,7 @@ class GridBatch:
         """Rebuild a signed field into a clean narrow-band SDF on a (possibly pruned) grid batch.
 
         If ``pad`` is ``True`` the grid is first dilated by ``band`` voxels so the redistance has
-        room to fill the full ``±band*vx`` band, then :meth:`reinitialize_sdf` is run, and finally, if
+        room to fill the full ``+/-band*vx`` band, then :meth:`reinitialize_sdf` is run, and finally, if
         ``prune`` is ``True``, the grid is pruned to the voxels strictly inside the band
         (``|phi| < band*vx*0.999``).
 
