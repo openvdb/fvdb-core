@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import itertools
+import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,6 +87,45 @@ _voxelsize_nonstandard_shape_params = list(
         ],
     )
 )
+
+
+_NANOVDB_GRID_MAGICS = (0x314244566F6E614E, 0x304244566F6E614E)  # "NanoVDB1", "NanoVDB0"
+_INDEX_LEAF_BYTES = 96  # LeafData<ValueOnIndex>: bbox min/dif/flags, value mask, offset, prefix sum
+
+
+def _strip_nanovdb_bboxes(path: str) -> int:
+    """Rewrite every grid of an uncompressed .nvdb file the way NanoVDB writes it with
+    StatsMode::Disable: the grid's HasBBox flag off, empty root and world bboxes, and each node
+    keeping only its origin (internal nodes' bbox max zeroed, leaves' bbox extent zeroed). The
+    grid checksums are disabled, as they no longer match. Returns the number of grids rewritten."""
+    buf = bytearray(Path(path).read_bytes())
+    starts = sorted(
+        i for magic in _NANOVDB_GRID_MAGICS for i in range(len(buf) - 7) if buf[i : i + 8] == struct.pack("<Q", magic)
+    )
+    for g in starts:
+        struct.pack_into("<Q", buf, g + 8, 0xFFFFFFFFFFFFFFFF)  # mChecksum: disabled
+        (flags,) = struct.unpack_from("<I", buf, g + 20)
+        struct.pack_into("<I", buf, g + 20, flags & ~2)  # mFlags: HasBBox off
+        big = sys.float_info.max
+        struct.pack_into("<6d", buf, g + 560, big, big, big, -big, -big, -big)  # mWorldBBox: empty
+        tree = g + 672  # sizeof(GridData)
+        offsets = struct.unpack_from("<4q", buf, tree)  # leaf, lower, upper, root
+        counts = struct.unpack_from("<3I", buf, tree + 32)  # leaf, lower, upper
+        int_max, int_min = 2**31 - 1, -(2**31)
+        struct.pack_into("<6i", buf, tree + offsets[3], *(3 * [int_max] + 3 * [int_min]))  # root mBBox
+        for level in (2, 1):  # upper, lower: mBBox[1] unset (zero), mFlags no bbox
+            if counts[level]:
+                stride = (offsets[level - 1] - offsets[level]) // counts[level]
+                for n in range(counts[level]):
+                    node = tree + offsets[level] + n * stride
+                    struct.pack_into("<3i", buf, node + 12, 0, 0, 0)
+                    struct.pack_into("<Q", buf, node + 24, 0)
+        for n in range(counts[0]):  # leaves: mBBoxDif zero, mFlags bit1 (has bbox) off
+            leaf = tree + offsets[0] + n * _INDEX_LEAF_BYTES
+            buf[leaf + 12 : leaf + 15] = b"\0\0\0"
+            buf[leaf + 15] &= ~2 & 0xFF
+    Path(path).write_bytes(bytes(buf))
+    return len(starts)
 
 
 class TestIO(unittest.TestCase):
@@ -365,6 +406,35 @@ class TestIO(unittest.TestCase):
                 grid2, data2, names = fvdb.GridBatch.from_nanovdb(temp.name, device=device)
                 self.assertTrue(torch.all(grid2.ijk.jdata == grid.ijk.jdata))
                 self.assertTrue(torch.all(data2.jdata == data.jdata))
+
+    @parameterized.expand(["cpu", "cuda"])
+    def test_load_grids_saved_without_bboxes(self, device):
+        # A file written with StatsMode::Disable has no node, root or grid bboxes. Loading computes
+        # them, so bbox queries and the topology ops that read them match the saved grids.
+        ijk = fvdb.JaggedTensor(
+            [
+                torch.tensor([[1, 2, 3], [9, 9, 9], [5000, 5000, 5000]], dtype=torch.int32),
+                torch.tensor([[-5000, -20, 7], [-5000, -20, 8], [40, -4100, 40]], dtype=torch.int32),
+            ]
+        ).to(device)
+        grid = fvdb.GridBatch.from_ijk(ijk)
+        with tempfile.NamedTemporaryFile(suffix=".nvdb") as temp:
+            grid.save_nanovdb(temp.name, compressed=False)
+            self.assertEqual(_strip_nanovdb_bboxes(temp.name), grid.grid_count)
+            loaded, _, _ = fvdb.GridBatch.from_nanovdb(temp.name, device=device)
+
+        def same_voxels(a: fvdb.GridBatch, b: fvdb.GridBatch) -> None:
+            self.assertTrue(torch.equal(a.ijk.joffsets, b.ijk.joffsets))
+            self.assertTrue(torch.equal(a.ijk.jdata, b.ijk.jdata))
+
+        same_voxels(loaded, grid)
+        self.assertTrue(torch.equal(loaded.bboxes, grid.bboxes))
+        same_voxels(loaded.dilated_grid(1), grid.dilated_grid(1))
+        same_voxels(loaded.coarsened_grid(2), grid.coarsened_grid(2))
+        same_voxels(loaded.refined_grid(2), grid.refined_grid(2))
+        same_voxels(loaded.merged_grid(grid), grid)
+        mask = fvdb.JaggedTensor([torch.ones(3, dtype=torch.bool), torch.ones(3, dtype=torch.bool)]).to(device)
+        same_voxels(loaded.pruned_grid(mask), grid)
 
     @parameterized.expand(["cpu", "cuda"])
     def test_voxelsize_and_origin(self, device):

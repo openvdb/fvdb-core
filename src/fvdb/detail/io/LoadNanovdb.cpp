@@ -13,6 +13,7 @@
 #include <nanovdb/io/IO.h>
 #include <nanovdb/tools/CreateNanoGrid.h>
 #include <nanovdb/tools/GridBuilder.h>
+#include <nanovdb/tools/GridStats.h>
 #include <nanovdb/tools/VoxelBlockManager.h>
 
 #include <torch/types.h>
@@ -135,7 +136,9 @@ isFvdbBlindData(const nanovdb::GridBlindMetaData &blindMetadata) {
 
 /// @brief Copy a source index grid (ValueIndex or ValueOnIndex) to a
 /// nanovdb::GridHandle<nanovdb::HostBuffer>.
-///        If the source type is ValueIndex it will be set to ValueOnIndex.
+///        If the source type is ValueIndex it will be set to ValueOnIndex. A grid saved without
+///        bounding boxes (StatsMode::Disable) gets them computed, so every grid in fVDB has valid
+///        node bounding boxes.
 /// @tparam SourceGridT The type of the source grid (must be a nanovdb::ValueIndex)
 /// @tparam TargetGridT The type of the target grid (must be a form of index grid)
 /// @param sourceGrid A host pointer to the source grid to copy
@@ -168,7 +171,16 @@ copyIndexGridToHandle(const nanovdb::NanoGrid<SourceGridT> *sourceGrid) {
     normalizeStandaloneGridHeader(data, gridSize);
     data->mGridClass = nanovdb::GridClass::IndexGrid;
     data->mGridType  = nanovdb::toGridType<TargetGridT>();
-    return nanovdb::GridHandle<nanovdb::HostBuffer>(std::move(buf));
+    nanovdb::GridHandle<nanovdb::HostBuffer> handle(std::move(buf));
+    // A grid saved with StatsMode::Disable keeps each node's origin but leaves the rest of its
+    // bbox unset, and fVDB reads the node, root and grid bboxes (e.g. to size and place topology
+    // passes, and for bbox queries). Without active voxels a grid has no bbox either way, and
+    // recomputing it is a no-op.
+    nanovdb::NanoGrid<TargetGridT> *grid = handle.template grid<TargetGridT>();
+    if (!grid->hasBBox()) {
+        nanovdb::tools::updateGridStats(grid, nanovdb::tools::StatsMode::BBox);
+    }
+    return handle;
 }
 
 /// @brief Whether a copied index grid meets the layout fVDB's CUDA ops need to iterate its active

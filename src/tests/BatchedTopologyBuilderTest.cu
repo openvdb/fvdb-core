@@ -33,9 +33,8 @@ namespace {
 
 namespace b = batched;
 
-// Empties the bbox of every upper node of `grid`, as on a grid written with StatsMode::Disable:
-// CreateNanoGrid still stores each node's origin in mBBox[0] (origin() reads it back) but leaves
-// mBBox[1] unset.
+// Empties the bbox of every upper node of `grid` and keeps its origin, which NanoVDB stores in
+// mBBox[0] (origin() reads it back).
 __global__ void
 clearUpperBBoxes(b::GridT *grid) {
     b::RootT &root = grid->tree().root();
@@ -193,8 +192,8 @@ TEST_F(BatchedTopologyBuilderTest, UnionWithItselfKeepsEverySourceLeaf) {
 }
 
 TEST_F(BatchedTopologyBuilderTest, PruneAndUnionNeedNoUpperNodeBBoxes) {
-    // Prune and Union keep each source upper node's root tile, so they read node origins rather
-    // than the bbox statistics a grid written with StatsMode::Disable lacks.
+    // Prune and Union keep each source upper node's root tile, so they read node origins and not
+    // the nodes' active-voxel bboxes.
     for (const b::GridT *grid: mSource.grids) {
         clearUpperBBoxes<<<1, 1, 0, mStream>>>(const_cast<b::GridT *>(grid));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -209,7 +208,8 @@ TEST_F(BatchedTopologyBuilderTest, PruneAndUnionNeedNoUpperNodeBBoxes) {
             mSource, pass, 0, numGrids, b::passTiles(mSource, pass, mStream), chunk, mStream);
         EXPECT_EQ(chunk.leafCounts, mSource.leafCounts);
     }
-    // A pass that sizes its root tiles by the bboxes still rejects the grids.
+    // A pass that sizes its root tiles by the bboxes rejects an empty one rather than skip the
+    // node's tiles.
     expectThrowsWith(
         [&] {
             b::runBatchedTopologyPass(

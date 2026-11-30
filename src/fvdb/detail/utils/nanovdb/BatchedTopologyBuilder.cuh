@@ -10,9 +10,10 @@
 // training iteration (issue #755), that per-member overhead dominates. This header drives the
 // builder over the whole batch instead:
 //
-//   roots   one kernel gathers every source grid's upper-node bounding boxes, read back with one
-//           host wait; the host derives each output grid's speculative root tiles from them the way
-//           NanoVDB's single-grid consumers do;
+//   roots   one kernel gathers a box per upper node of every source grid (its active-voxel bbox,
+//           or for Prune and Union its extent), read back with one host wait; the host derives
+//           each output grid's speculative root tiles from them the way NanoVDB's single-grid
+//           consumers do;
 //   masks   per builder run, one launch over the run's source leaves fills the builder's densified
 //           child masks, through NanoVDB's Refine/Coarsen/Prune internal-node functors or fvdb's
 //           BoxDilate and Union marking;
@@ -340,8 +341,7 @@ struct BoxNeighbors {
 
 /// One thread per source grid: its upper-node count, and a box per upper node at
 /// `boxes + 6 * upperStart[g]` (min xyz, then max xyz). The box is the node's active-voxel bbox, or
-/// with `extents` the node's whole index extent, which needs only its origin and so no bbox
-/// statistics (a grid written with StatsMode::Disable has none).
+/// with `extents` the node's whole index extent, which needs only its origin.
 static __global__ void
 gatherUpperBBoxes(const GridT *const *grids,
                   const int64_t *upperStart,
@@ -606,9 +606,8 @@ sourceFromGridBatch(const GridBatchData &batch) {
         src.leafCounts.push_back(leaves);
         // Every upper node holds at least one leaf, so `leaves` also bounds the upper nodes; it
         // keeps a grid with a few far-flung voxels from sizing the readback by its bbox volume. An
-        // empty bbox on a grid with leaves (one written without bbox statistics) falls back to
-        // `leaves`, so Prune and Union still build it, and the other ops reach processedTiles'
-        // empty-bbox check rather than failing the capacity check here.
+        // empty bbox on a grid with leaves falls back to `leaves`, so a bad bbox reaches
+        // processedTiles' empty-bbox check rather than failing the capacity check here.
         int64_t capacity = 0;
         if (leaves > 0) {
             const nanovdb::CoordBBox bbox = batch.bboxAt(i);
@@ -758,8 +757,8 @@ sourceLeafTables(const BatchedTopologySource &src, cudaStream_t stream) {
 }
 
 /// Whether `op` derives its root tiles from its source upper nodes' active-voxel bboxes. Prune and
-/// Union keep each source upper node's own root tile, so they read the nodes' extents instead and
-/// accept grids written without bbox statistics.
+/// Union keep each source upper node's own root tile, so they read the nodes' extents instead,
+/// which depend only on the node origins.
 constexpr bool
 readsActiveUpperBBoxes(TopologyPassSpec::Op op) {
     return op != TopologyPassSpec::Op::Prune && op != TopologyPassSpec::Op::Union;
@@ -784,7 +783,7 @@ readUpperBBoxes(const BatchedTopologySource &src,
     torch::Tensor gridsDev      = uploadTable(gridTable, src.device, stream);
     torch::Tensor upperStartDev = uploadTable(upperStart, src.device, stream);
 
-    // One int32 block: the per-grid counts, then 6 ints per upper-node bbox.
+    // One int32 block: the per-grid counts, then 6 ints per upper-node box.
     const int64_t words = numGrids + 6 * upperStart[numGrids];
     torch::Tensor dev   = torch::empty({words}, torch::dtype(torch::kInt32).device(src.device));
     torch::Tensor host  = torch::empty({words}, torch::dtype(torch::kInt32).pinned_memory(true));
@@ -828,9 +827,9 @@ readUpperBBoxes(const BatchedTopologySource &src,
 /// The speculative root tiles of one output grid, from the upper-node boxes readUpperBBoxes reads
 /// for `pass.op` from its source grid (Union: from both sources' grids), as NanoVDB's single-grid
 /// consumers derive them for each op. An upper node with an empty box throws: its leaves would
-/// still be processed, and the mask fills would look up a root tile that was never added. Only an
-/// active-voxel bbox can be empty, as on a grid written without bbox statistics; Prune and Union
-/// read node extents, which never are.
+/// still be processed, and the mask fills would look up a root tile that was never added. Node
+/// extents (Prune, Union) are never empty, and fVDB's grids always carry valid active-voxel bboxes
+/// (fromNVDB computes them for grids saved without), so the check guards against corrupt grids.
 inline ProcessedTileMap
 processedTiles(const std::vector<nanovdb::CoordBBox> &uppers, const TopologyPassSpec &pass) {
     namespace topo = nanovdb::tools::cuda::topology::detail;
@@ -874,7 +873,8 @@ processedTiles(const std::vector<nanovdb::CoordBBox> &uppers, const TopologyPass
 }
 
 /// The speculative root tiles of every output grid of `pass` over `src`, after one host wait for
-/// the source upper-node bounding boxes. A Union pass reads both sources' boxes in that one wait.
+/// the source upper-node boxes (see readUpperBBoxes). A Union pass reads both sources' boxes in
+/// that one wait.
 inline std::vector<ProcessedTileMap>
 passTiles(const BatchedTopologySource &src, const TopologyPassSpec &pass, cudaStream_t stream) {
     checkTopologySource(src);
