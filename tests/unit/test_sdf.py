@@ -630,6 +630,15 @@ class ReinitializeSdfTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gb.rebuild_narrow_band(two_lists, band=self.band, pad=pad)
 
+    def test_rebuild_accepts_zero_grid_batch(self):
+        gb = fvdb.GridBatch.from_zero_grids(device=self.device)
+        field = gb.jagged_like(torch.empty(0, device=self.device))
+        for pad in (True, False):
+            with self.subTest(pad=pad):
+                out_grid, phi = gb.rebuild_narrow_band(field, band=self.band, pad=pad)
+                self.assertEqual(out_grid.grid_count, 0)
+                self.assertEqual(phi.jdata.numel(), 0)
+
     def test_rebuild_rejects_field_on_another_device(self):
         gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([self.grid.ijk]), voxel_sizes=self.vx, origins=0.0)
         field = fvdb.JaggedTensor([torch.ones(self.grid.num_voxels)])  # CPU field, CUDA grid

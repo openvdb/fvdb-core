@@ -43,7 +43,8 @@ def _check_field_split(grid: GridBatch, field: JaggedTensor) -> None:
         raise RuntimeError(
             f"All tensors must be on the same device ({grid.device}) as index grid but got {field.device}"
         )
-    field_offsets, grid_offsets = field.joffsets, grid.joffsets
+    # grid.data.joffsets always has grid_count + 1 entries (GridBatch.joffsets is empty for zero grids)
+    field_offsets, grid_offsets = field.joffsets, grid.data.joffsets
     if field_offsets.shape != grid_offsets.shape:
         raise ValueError(f"field has {field_offsets.shape[0] - 1} lists but the grid batch has {grid.grid_count} grids")
     if grid.grid_count <= 1 or field_offsets is grid_offsets:
