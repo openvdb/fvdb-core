@@ -4,6 +4,7 @@
 #include <fvdb/detail/GridBatchDataFactory.h>
 #include <fvdb/detail/ops/MakeContiguous.h>
 #include <fvdb/detail/ops/SerializeGrid.h>
+#include <fvdb/detail/utils/nanovdb/GridHeaderUtils.h>
 
 #include <nanovdb/HostBuffer.h>
 #include <nanovdb/tools/VoxelBlockManager.h>
@@ -123,7 +124,13 @@ deserializeGrid(const torch::Tensor &serialized) {
     memcpy(buf.data(), gridBuffer, sizeofGrid);
 
     // Parsing the chain validates what was read back before anything trusts it.
-    GridStorage storage(GridStorage::HostHandle(std::move(buf)));
+    GridStorage::HostHandle handle(std::move(buf));
+    // Grids pickled after being loaded from a file saved without bboxes, before loading computed
+    // them, have none. Computing them changes no voxel index, so pickled features stay aligned.
+    for (uint32_t i = 0; i < handle.gridCount(); ++i) {
+        computeMissingGridBBoxes(handle.grid<nanovdb::ValueOnIndex>(i));
+    }
+    GridStorage storage(std::move(handle));
 
     std::vector<nanovdb::Vec3d> voxelSizes, voxelOrigins;
     voxelSizes.reserve(numGrids);

@@ -135,7 +135,8 @@ isFvdbBlindData(const nanovdb::GridBlindMetaData &blindMetadata) {
 
 /// @brief Copy a source index grid (ValueIndex or ValueOnIndex) to a
 /// nanovdb::GridHandle<nanovdb::HostBuffer>.
-///        If the source type is ValueIndex it will be set to ValueOnIndex.
+///        If the source type is ValueIndex it will be set to ValueOnIndex. A grid saved without
+///        bounding boxes (StatsMode::Disable) gets them computed (see computeMissingGridBBoxes).
 /// @tparam SourceGridT The type of the source grid (must be a nanovdb::ValueIndex)
 /// @tparam TargetGridT The type of the target grid (must be a form of index grid)
 /// @param sourceGrid A host pointer to the source grid to copy
@@ -168,7 +169,9 @@ copyIndexGridToHandle(const nanovdb::NanoGrid<SourceGridT> *sourceGrid) {
     normalizeStandaloneGridHeader(data, gridSize);
     data->mGridClass = nanovdb::GridClass::IndexGrid;
     data->mGridType  = nanovdb::toGridType<TargetGridT>();
-    return nanovdb::GridHandle<nanovdb::HostBuffer>(std::move(buf));
+    nanovdb::GridHandle<nanovdb::HostBuffer> handle(std::move(buf));
+    computeMissingGridBBoxes(handle.template grid<TargetGridT>());
+    return handle;
 }
 
 /// @brief Whether a copied index grid meets the layout fVDB's CUDA ops need to iterate its active
