@@ -33,15 +33,17 @@ namespace {
 
 namespace b = batched;
 
-// Empties the bbox of every upper node of `grid` and keeps its origin, which NanoVDB stores in
-// mBBox[0] (origin() reads it back).
+// Leaves every upper node of `grid` with an empty bbox that starts at the node's origin, which
+// origin() reads back from mBBox[0].
 __global__ void
 clearUpperBBoxes(b::GridT *grid) {
     b::RootT &root = grid->tree().root();
     for (uint32_t t = 0; t < root.tileCount(); ++t) {
         auto *tile = root.tile(t);
         if (tile->isChild()) {
-            nanovdb::CoordBBox &bbox = root.getChild(tile)->data()->mBBox;
+            b::UpperT *upper         = root.getChild(tile);
+            nanovdb::CoordBBox &bbox = upper->data()->mBBox;
+            bbox[0]                  = upper->origin();
             bbox[1]                  = bbox[0].offsetBy(-1);
         }
     }

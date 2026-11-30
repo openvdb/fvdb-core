@@ -606,8 +606,9 @@ sourceFromGridBatch(const GridBatchData &batch) {
         src.leafCounts.push_back(leaves);
         // Every upper node holds at least one leaf, so `leaves` also bounds the upper nodes; it
         // keeps a grid with a few far-flung voxels from sizing the readback by its bbox volume. An
-        // empty bbox on a grid with leaves falls back to `leaves`, so a bad bbox reaches
-        // processedTiles' empty-bbox check rather than failing the capacity check here.
+        // empty bbox on a grid with leaves falls back to `leaves`, so Prune and Union (which read
+        // node extents) still build it, and the other ops reach processedTiles' empty-bbox check
+        // rather than failing the capacity check here.
         int64_t capacity = 0;
         if (leaves > 0) {
             const nanovdb::CoordBBox bbox = batch.bboxAt(i);
@@ -829,7 +830,7 @@ readUpperBBoxes(const BatchedTopologySource &src,
 /// consumers derive them for each op. An upper node with an empty box throws: its leaves would
 /// still be processed, and the mask fills would look up a root tile that was never added. Node
 /// extents (Prune, Union) are never empty, and fVDB's grids always carry valid active-voxel bboxes
-/// (fromNVDB computes them for grids saved without), so the check guards against corrupt grids.
+/// (see computeMissingGridBBoxes), so the check guards against corrupt grids.
 inline ProcessedTileMap
 processedTiles(const std::vector<nanovdb::CoordBBox> &uppers, const TopologyPassSpec &pass) {
     namespace topo = nanovdb::tools::cuda::topology::detail;
