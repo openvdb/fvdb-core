@@ -1039,7 +1039,7 @@ def laplacian_smooth(
     grid: GridBatchData,
     field: JaggedTensor,
     iterations: int,
-    mode: SmoothingMode,
+    smoothing_mode: SmoothingMode,
     boundary_values: torch.Tensor | None,
 ) -> JaggedTensor: ...
 

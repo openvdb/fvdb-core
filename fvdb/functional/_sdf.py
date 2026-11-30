@@ -169,7 +169,7 @@ def reinitialize_sdf_batch(
 
               sdf = reinitialize_sdf_batch(grid, field, band)
               bw = [band * float(grid.voxel_size_at(i)[0]) for i in range(grid.grid_count)]
-              sdf = laplacian_smooth_batch(grid, sdf, n, boundary_value=bw)
+              sdf = laplacian_smooth_batch(grid, sdf, n, boundary_values=bw)
               sdf = reinitialize_sdf_batch(grid, sdf, band)
 
     .. seealso:: :func:`reinitialize_sdf_single`, :func:`rebuild_narrow_band_batch`,
@@ -261,7 +261,7 @@ def rebuild_narrow_band_batch(
 
               g, sdf = rebuild_narrow_band_batch(grid, field, band, prune=False)
               bw = [band * float(g.voxel_size_at(i)[0]) for i in range(g.grid_count)]
-              sdf = laplacian_smooth_batch(g, sdf, n, boundary_value=bw)
+              sdf = laplacian_smooth_batch(g, sdf, n, boundary_values=bw)
               g, sdf = rebuild_narrow_band_batch(g, sdf, band, pad=False)
 
     .. seealso:: :func:`rebuild_narrow_band_single`, :func:`reinitialize_sdf_batch`

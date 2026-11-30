@@ -6,40 +6,40 @@
 from __future__ import annotations
 
 import warnings
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 
 from .. import _fvdb_cpp
 from ..enums import SmoothingMode, _to_cpp_enum
 from ..jagged_tensor import JaggedTensor
+from ..types import NumericMaxRank1, NumericScalar
 
 if TYPE_CHECKING:
     from ..grid import Grid
     from ..grid_batch import GridBatch
 
 
-def _to_cpp_smoothing(mode: SmoothingMode) -> "_fvdb_cpp.SmoothingMode":
+def _to_cpp_smoothing(smoothing_mode: SmoothingMode) -> "_fvdb_cpp.SmoothingMode":
     """Convert a public :class:`fvdb.SmoothingMode` to the bound C++ enum (matched by member name)."""
-    return _to_cpp_enum(SmoothingMode, _fvdb_cpp.SmoothingMode, mode)
+    return _to_cpp_enum(SmoothingMode, _fvdb_cpp.SmoothingMode, smoothing_mode)
 
 
-def _boundary_values(
-    boundary_value: float | Sequence[float] | torch.Tensor | None, grid_count: int
-) -> torch.Tensor | None:
+def _boundary_values(boundary_values: NumericMaxRank1 | None, grid_count: int) -> torch.Tensor | None:
     """One boundary value per grid as a 1-D tensor, or ``None`` for zero flux.
 
-    Python numbers stay on the host (as float64, so they are rounded once, to the field's dtype),
-    where the op validates them without a device synchronization; a tensor keeps its device (a
-    device tensor costs one synchronization to validate)."""
-    if boundary_value is None:
+    Python numbers and NumPy values go to the host explicitly (not PyTorch's default device), as
+    float64 so they are rounded once, to the field's dtype; the op validates them there without a
+    device synchronization. A tensor keeps its device (a device tensor costs one synchronization to
+    validate)."""
+    if boundary_values is None:
         return None
-    if isinstance(boundary_value, torch.Tensor):
-        values = boundary_value
+    if isinstance(boundary_values, torch.Tensor):
+        values = boundary_values
         if not values.is_floating_point():
             values = values.to(torch.float64)
     else:
-        values = torch.as_tensor(boundary_value, dtype=torch.float64)
+        values = torch.as_tensor(boundary_values, dtype=torch.float64, device="cpu")
     if values.dim() == 0:
         values = values.expand(grid_count)
     return values
@@ -54,8 +54,8 @@ def laplacian_smooth_batch(
     grid: GridBatch,
     field: JaggedTensor,
     iterations: int = 1,
-    mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
-    boundary_value: float | Sequence[float] | torch.Tensor | None = None,
+    smoothing_mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
+    boundary_values: NumericMaxRank1 | None = None,
 ) -> JaggedTensor:
     """Smooth a per-voxel field on a grid batch with the 6-neighbour umbrella Laplacian.
 
@@ -72,8 +72,8 @@ def laplacian_smooth_batch(
         field (JaggedTensor): Per-voxel values with ``jdata`` of shape ``(N,)`` or ``(N, C)``,
             ``float32`` or ``float64``.
         iterations (int): Number of smoothing iterations (``0`` returns a copy).
-        mode (SmoothingMode): The smoothing schedule each iteration applies.
-        boundary_value (float | Sequence[float] | torch.Tensor | None): How an inactive face
+        smoothing_mode (SmoothingMode): The smoothing schedule each iteration applies.
+        boundary_values (NumericMaxRank1 | None): How an inactive face
             neighbour is read. ``None`` (default) reads it as the centre voxel's own value, so the
             face contributes nothing (zero flux) -- the natural choice for features, colours and
             other unsigned data. A non-negative value ``b`` (one for the whole batch, or one per
@@ -91,7 +91,7 @@ def laplacian_smooth_batch(
 
               sdf = grid.reinitialize_sdf(field, band=band)
               bw = [band * float(grid.voxel_size_at(i)[0]) for i in range(grid.grid_count)]
-              sdf = grid.laplacian_smooth(sdf, iterations=n, boundary_value=bw)
+              sdf = grid.laplacian_smooth(sdf, iterations=n, boundary_values=bw)
               sdf = grid.reinitialize_sdf(sdf, band=band)
 
         * With ``w = 1`` the update replaces each voxel with its neighbour mean, which does not
@@ -102,17 +102,17 @@ def laplacian_smooth_batch(
           requires grad gets a warning). CUDA only.
         * Synchronization: none when ``field`` shares the grid's offsets (built with
           :meth:`~fvdb.GridBatch.jagged_like` or returned by an op on this grid) and
-          ``boundary_value`` is Python numbers or a host tensor. :meth:`~fvdb.GridBatch.voxel_size_at`
+          ``boundary_values`` are Python numbers or a host tensor. :meth:`~fvdb.GridBatch.voxel_size_at`
           reads the host copy of a grid's voxel size, so the recipe above stays sync-free;
           ``grid.voxel_sizes`` is on the device. A batch field with its own offsets (for example
           one assembled from a list of tensors) costs one synchronization to check its per-grid
-          split, and a device ``boundary_value`` costs one to validate.
+          split, and a device ``boundary_values`` tensor costs one to validate.
 
     .. seealso:: :func:`laplacian_smooth_single`, :func:`reinitialize_sdf_batch`
     """
     _warn_if_requires_grad(field.jdata)
-    boundary = _boundary_values(boundary_value, grid.grid_count)
-    result = _fvdb_cpp.laplacian_smooth(grid.data, field._impl, iterations, _to_cpp_smoothing(mode), boundary)
+    boundary = _boundary_values(boundary_values, grid.grid_count)
+    result = _fvdb_cpp.laplacian_smooth(grid.data, field._impl, iterations, _to_cpp_smoothing(smoothing_mode), boundary)
     return JaggedTensor(impl=result)
 
 
@@ -120,8 +120,8 @@ def laplacian_smooth_single(
     grid: Grid,
     field: torch.Tensor,
     iterations: int = 1,
-    mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
-    boundary_value: float | None = None,
+    smoothing_mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
+    boundary_value: NumericScalar | None = None,
 ) -> torch.Tensor:
     """Smooth a per-voxel field on a single grid with the 6-neighbour umbrella Laplacian.
 
@@ -130,8 +130,8 @@ def laplacian_smooth_single(
         field (torch.Tensor): Per-voxel values, shape ``(num_voxels,)`` or ``(num_voxels, C)``,
             ``float32`` or ``float64``.
         iterations (int): Number of smoothing iterations (``0`` returns a copy).
-        mode (SmoothingMode): The smoothing schedule each iteration applies.
-        boundary_value (float | None): How an inactive face neighbour is read: ``None`` (default)
+        smoothing_mode (SmoothingMode): The smoothing schedule each iteration applies.
+        boundary_value (NumericScalar | None): How an inactive face neighbour is read: ``None`` (default)
             for zero flux, or a non-negative ``b`` read as ``-b`` beside a negative centre value and
             ``+b`` otherwise. For a narrow-band SDF pass ``band * voxel_size``.
 
@@ -151,5 +151,5 @@ def laplacian_smooth_single(
         field_impl = grid.data.jagged_like(field)
     else:
         field_impl = JaggedTensor(field)._impl  # let the op report the mismatch
-    result = _fvdb_cpp.laplacian_smooth(grid.data, field_impl, iterations, _to_cpp_smoothing(mode), boundary)
+    result = _fvdb_cpp.laplacian_smooth(grid.data, field_impl, iterations, _to_cpp_smoothing(smoothing_mode), boundary)
     return JaggedTensor(impl=result).jdata

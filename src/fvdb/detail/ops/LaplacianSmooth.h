@@ -45,7 +45,7 @@ enum class SmoothingMode : int32_t {
 ///                        otherwise).
 /// @param iterations      Number of smoothing iterations (>= 0; 0 returns a copy). A Taubin
 ///                        iteration is two passes.
-/// @param mode            Which umbrella-Laplacian schedule each iteration applies.
+/// @param smoothingMode   Which umbrella-Laplacian schedule each iteration applies.
 /// @param boundaryValues  How an inactive face neighbour is read. std::nullopt: as the centre
 ///                        voxel's own value (zero flux; the face contributes nothing). Otherwise a
 ///                        1-D floating-point tensor, on the host or the field's device, of one
@@ -57,7 +57,7 @@ enum class SmoothingMode : int32_t {
 JaggedTensor laplacianSmooth(const GridBatchData &batchHdl,
                              const JaggedTensor &field,
                              int iterations,
-                             SmoothingMode mode,
+                             SmoothingMode smoothingMode,
                              const std::optional<torch::Tensor> &boundaryValues);
 
 } // namespace ops

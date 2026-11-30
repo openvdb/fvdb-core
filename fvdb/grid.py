@@ -33,7 +33,7 @@ import torch
 from ._fvdb_cpp import GridBatchData
 from .enums import SmoothingMode
 from .jagged_tensor import JaggedTensor
-from .types import DeviceIdentifier, NumericMaxRank1
+from .types import DeviceIdentifier, NumericMaxRank1, NumericScalar
 
 if TYPE_CHECKING:
     from .grid_batch import GridBatch
@@ -1608,13 +1608,13 @@ class Grid:
         self,
         field: torch.Tensor,
         iterations: int = 1,
-        mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
-        boundary_value: float | None = None,
+        smoothing_mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
+        boundary_value: NumericScalar | None = None,
     ) -> torch.Tensor:
         """Smooth a per-voxel field on this grid with the 6-neighbour umbrella Laplacian.
 
         Each pass moves every voxel toward the mean of its six face neighbours,
-        ``out = (1 - w) * in + w * mean(neighbours)``, for every channel independently; ``mode``
+        ``out = (1 - w) * in + w * mean(neighbours)``, for every channel independently; ``smoothing_mode``
         selects the passes per iteration (see :class:`~fvdb.SmoothingMode`). The grid topology is
         unchanged.
 
@@ -1622,8 +1622,8 @@ class Grid:
             field (torch.Tensor): Per-voxel values, shape ``(num_voxels,)`` or ``(num_voxels, C)``,
                 ``float32`` or ``float64``.
             iterations (int): Number of smoothing iterations (``0`` returns a copy).
-            mode (SmoothingMode): The smoothing schedule each iteration applies.
-            boundary_value (float | None): How an inactive face neighbour is read. ``None``
+            smoothing_mode (SmoothingMode): The smoothing schedule each iteration applies.
+            boundary_value (NumericScalar | None): How an inactive face neighbour is read. ``None``
                 (default) for zero flux (the face contributes nothing), or a non-negative ``b`` read
                 as ``-b`` beside a negative centre value and ``+b`` otherwise (sign continuation, for
                 signed fields; for a narrow-band SDF pass ``band * voxel_size[0]``).
@@ -1645,7 +1645,7 @@ class Grid:
         """
         from . import functional
 
-        return functional.laplacian_smooth_single(self, field, iterations, mode, boundary_value)
+        return functional.laplacian_smooth_single(self, field, iterations, smoothing_mode, boundary_value)
 
     def integrate_tsdf(
         self,

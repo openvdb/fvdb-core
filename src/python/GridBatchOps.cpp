@@ -489,7 +489,7 @@ bind_grid_batch_ops(py::module &m) {
           py::arg("grid"),
           py::arg("field"),
           py::arg("iterations"),
-          py::arg("mode"),
+          py::arg("smoothing_mode"),
           py::arg("boundary_values"));
 
     m.def("integrate_tsdf",

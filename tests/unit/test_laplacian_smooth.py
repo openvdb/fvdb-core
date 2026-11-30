@@ -79,7 +79,9 @@ class LaplacianSmoothTests(unittest.TestCase):
             for mode in (fvdb.SmoothingMode.MEAN_CURVATURE, fvdb.SmoothingMode.TAUBIN):
                 for boundary in (None, self.bw):
                     with self.subTest(field=name, mode=mode.name, boundary=boundary):
-                        out = self.grid.laplacian_smooth(field, iterations=3, mode=mode, boundary_value=boundary)
+                        out = self.grid.laplacian_smooth(
+                            field, iterations=3, smoothing_mode=mode, boundary_value=boundary
+                        )
                         expected = reference_smooth(self.grid, field, 3, mode, boundary)
                         self.assertEqual(out.shape, field.shape)
                         self.assertLess((out - expected).abs().max().item(), 1e-12)
@@ -93,7 +95,7 @@ class LaplacianSmoothTests(unittest.TestCase):
     def test_zero_flux_keeps_constant_field(self):
         field = torch.full((self.grid.num_voxels, 2), 0.7, device=self.device)
         for mode in (fvdb.SmoothingMode.MEAN_CURVATURE, fvdb.SmoothingMode.TAUBIN):
-            out = self.grid.laplacian_smooth(field, iterations=5, mode=mode)
+            out = self.grid.laplacian_smooth(field, iterations=5, smoothing_mode=mode)
             self.assertTrue(torch.allclose(out, field, atol=1e-6))
 
     def test_zero_iterations_returns_copy(self):
@@ -121,15 +123,35 @@ class LaplacianSmoothTests(unittest.TestCase):
             (self.grid, self.sdf, 3 * self.vx),
         )
         for grid, values, b in cases:  # warm up: the first call builds the grid's VoxelBlockManagers
-            grid.laplacian_smooth(values, iterations=2, boundary_value=b)
+            grid.laplacian_smooth(values, 2, fvdb.SmoothingMode.MEAN_CURVATURE, b)
         torch.cuda.synchronize()
         torch.cuda.set_sync_debug_mode("error")
         try:
             for grid, values, b in cases:
-                out = grid.laplacian_smooth(values, iterations=2, boundary_value=b)
-                grid.laplacian_smooth(out, iterations=1, boundary_value=b)  # chained output
+                out = grid.laplacian_smooth(values, 2, fvdb.SmoothingMode.MEAN_CURVATURE, b)
+                grid.laplacian_smooth(out, 1, fvdb.SmoothingMode.MEAN_CURVATURE, b)  # chained output
         finally:
             torch.cuda.set_sync_debug_mode("default")
+
+    def test_numeric_boundary_values_stay_on_the_host_under_a_cuda_default_device(self):
+        """Python numbers take the sync-free host path even when PyTorch's default device is CUDA."""
+        halves = [6, 5]
+        gb = fvdb.GridBatch.from_points(fvdb.JaggedTensor([self._cube_points(h) for h in halves]), voxel_sizes=self.vx)
+        field = gb.jagged_like(torch.randn(gb.total_voxels, device=self.device))
+        expected = gb.laplacian_smooth(field, iterations=2, boundary_values=[0.1, 0.25])
+        torch.cuda.synchronize()
+        torch.set_default_device(self.device)
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            out = gb.laplacian_smooth(field, iterations=2, boundary_values=[0.1, 0.25])
+            out_scalar = self.grid.laplacian_smooth(self.sdf, iterations=2, boundary_value=self.bw)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+            torch.set_default_device(None)
+        self.assertTrue(torch.equal(out.jdata, expected.jdata))
+        self.assertTrue(
+            torch.equal(out_scalar, self.grid.laplacian_smooth(self.sdf, iterations=2, boundary_value=self.bw))
+        )
 
     def test_mean_curvature_pass_is_exactly_the_neighbour_mean(self):
         """A large centre value must not cancel its neighbours' signal in float32."""
@@ -152,7 +174,7 @@ class LaplacianSmoothTests(unittest.TestCase):
         for mode in (fvdb.SmoothingMode.MEAN_CURVATURE, fvdb.SmoothingMode.TAUBIN):
             with self.subTest(mode=mode.name):
                 phi = self.grid.reinitialize_sdf(field, band=self.band, redistance_iters=6)
-                phi = self.grid.laplacian_smooth(phi, iterations=2, mode=mode, boundary_value=band_width)
+                phi = self.grid.laplacian_smooth(phi, iterations=2, smoothing_mode=mode, boundary_value=band_width)
                 phi = self.grid.reinitialize_sdf(phi, band=self.band, redistance_iters=6)
                 expected = reference_redistance(self.grid, field, band=self.band, iters=6, order=1)
                 expected = reference_smooth(self.grid, expected, 2, mode, band_width)
@@ -164,11 +186,16 @@ class LaplacianSmoothTests(unittest.TestCase):
         gb = fvdb.GridBatch.from_points(fvdb.JaggedTensor([self._cube_points(h) for h in halves]), voxel_sizes=self.vx)
         field = gb.jagged_like(torch.randn(gb.total_voxels, 2, device=self.device))
         boundary = torch.tensor([0.1, 0.2, 0.3], device=self.device)
-        out = gb.laplacian_smooth(field, iterations=2, mode=fvdb.SmoothingMode.TAUBIN, boundary_value=boundary)
+        out = gb.laplacian_smooth(
+            field, iterations=2, smoothing_mode=fvdb.SmoothingMode.TAUBIN, boundary_values=boundary
+        )
         for i, h in enumerate(halves):
             single = fvdb.Grid.from_points(self._cube_points(h), voxel_size=self.vx)
             expected = single.laplacian_smooth(
-                field[i].jdata, iterations=2, mode=fvdb.SmoothingMode.TAUBIN, boundary_value=float(boundary[i])
+                field[i].jdata,
+                iterations=2,
+                smoothing_mode=fvdb.SmoothingMode.TAUBIN,
+                boundary_value=float(boundary[i]),
             )
             self.assertTrue(torch.allclose(out[i].jdata, expected, atol=1e-6))
 
@@ -180,8 +207,8 @@ class LaplacianSmoothTests(unittest.TestCase):
             fvdb.JaggedTensor([self._cube_points(h) for h in halves[1:]]), voxel_sizes=self.vx
         )
         values = torch.randn(view.total_voxels, device=self.device)
-        out_view = view.laplacian_smooth(view.jagged_like(values), iterations=3, boundary_value=[0.1, 0.2])
-        out_sa = standalone.laplacian_smooth(standalone.jagged_like(values), iterations=3, boundary_value=[0.1, 0.2])
+        out_view = view.laplacian_smooth(view.jagged_like(values), iterations=3, boundary_values=[0.1, 0.2])
+        out_sa = standalone.laplacian_smooth(standalone.jagged_like(values), iterations=3, boundary_values=[0.1, 0.2])
         self.assertTrue(torch.equal(out_view.jdata, out_sa.jdata))
 
     def test_boundary_tensor_on_host_or_device(self):
@@ -189,9 +216,9 @@ class LaplacianSmoothTests(unittest.TestCase):
         gb = fvdb.GridBatch.from_points(fvdb.JaggedTensor([self._cube_points(h) for h in halves]), voxel_sizes=self.vx)
         field = gb.jagged_like(torch.randn(gb.total_voxels, device=self.device))
         host = torch.tensor([0.1, 0.25])
-        out_host = gb.laplacian_smooth(field, iterations=2, boundary_value=host)
-        out_device = gb.laplacian_smooth(field, iterations=2, boundary_value=host.to(self.device))
-        out_list = gb.laplacian_smooth(field, iterations=2, boundary_value=[0.1, 0.25])
+        out_host = gb.laplacian_smooth(field, iterations=2, boundary_values=host)
+        out_device = gb.laplacian_smooth(field, iterations=2, boundary_values=host.to(self.device))
+        out_list = gb.laplacian_smooth(field, iterations=2, boundary_values=[0.1, 0.25])
         self.assertTrue(torch.equal(out_host.jdata, out_device.jdata))
         self.assertTrue(torch.equal(out_host.jdata, out_list.jdata))
 
@@ -217,12 +244,12 @@ class LaplacianSmoothTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.grid.laplacian_smooth(torch.zeros(n, dtype=torch.int32, device=self.device))
         with self.assertRaises(TypeError):
-            self.grid.laplacian_smooth(self.sdf, mode="taubin")  # type: ignore[arg-type]
+            self.grid.laplacian_smooth(self.sdf, smoothing_mode="taubin")  # type: ignore[arg-type]
         gb = fvdb.GridBatch.from_points(
             fvdb.JaggedTensor([self._cube_points(4), self._cube_points(3)]), voxel_sizes=self.vx
         )
         with self.assertRaises(ValueError):
-            gb.laplacian_smooth(gb.jagged_like(torch.zeros(gb.total_voxels, device=self.device)), boundary_value=[0.1])
+            gb.laplacian_smooth(gb.jagged_like(torch.zeros(gb.total_voxels, device=self.device)), boundary_values=[0.1])
         # Right total and grid count, but the rows are split between the grids differently.
         counts = gb.num_voxels.tolist()
         swapped = fvdb.JaggedTensor(

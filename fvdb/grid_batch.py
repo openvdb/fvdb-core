@@ -1172,13 +1172,13 @@ class GridBatch:
         self,
         field: JaggedTensor,
         iterations: int = 1,
-        mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
-        boundary_value: float | Sequence[float] | torch.Tensor | None = None,
+        smoothing_mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
+        boundary_values: NumericMaxRank1 | None = None,
     ) -> JaggedTensor:
         """Smooth a per-voxel field on this grid batch with the 6-neighbour umbrella Laplacian.
 
         Each pass moves every voxel toward the mean of its six face neighbours,
-        ``out = (1 - w) * in + w * mean(neighbours)``, for every channel independently; ``mode``
+        ``out = (1 - w) * in + w * mean(neighbours)``, for every channel independently; ``smoothing_mode``
         selects the passes per iteration (see :class:`~fvdb.SmoothingMode`). The grid topology is
         unchanged.
 
@@ -1186,8 +1186,8 @@ class GridBatch:
             field (JaggedTensor): Per-voxel values with ``jdata`` of shape ``(N,)`` or ``(N, C)``,
                 ``float32`` or ``float64``.
             iterations (int): Number of smoothing iterations (``0`` returns a copy).
-            mode (SmoothingMode): The smoothing schedule each iteration applies.
-            boundary_value (float | Sequence[float] | torch.Tensor | None): How an inactive face
+            smoothing_mode (SmoothingMode): The smoothing schedule each iteration applies.
+            boundary_values (NumericMaxRank1 | None): How an inactive face
                 neighbour is read. ``None`` (default) for zero flux (the face contributes nothing),
                 or a non-negative ``b`` -- one for the batch or one per grid -- read as ``-b`` beside
                 a negative centre value and ``+b`` otherwise (sign continuation, for signed fields;
@@ -1205,7 +1205,7 @@ class GridBatch:
         """
         from . import functional
 
-        return functional.laplacian_smooth_batch(self, field, iterations, mode, boundary_value)
+        return functional.laplacian_smooth_batch(self, field, iterations, smoothing_mode, boundary_values)
 
     def max_pool(
         self,

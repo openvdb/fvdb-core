@@ -44,21 +44,21 @@ laplacianPass(const GridBatchData &batchHdl,
         CudaTag{},
         batchHdl,
         [=] __hostdev__(CudaTag,
-                        JIdxType gridIdx,
+                        JIdxType batchIdx,
                         nanovdb::Coord ijk,
-                        int64_t featureIdx,
+                        int64_t voxelIdx,
                         GridBatchData::Accessor acc) {
-            auto accessor               = acc.grid(gridIdx)->getAccessor();
-            const int64_t base          = acc.voxelOffset(gridIdx) - 1;
+            auto accessor               = acc.grid(batchIdx)->getAccessor();
+            const int64_t base          = acc.voxelOffset(batchIdx) - 1;
             const int64_t row[6]        = {faceRow(accessor.getValue(ijk.offsetBy(-1, 0, 0)), base),
                                            faceRow(accessor.getValue(ijk.offsetBy(1, 0, 0)), base),
                                            faceRow(accessor.getValue(ijk.offsetBy(0, -1, 0)), base),
                                            faceRow(accessor.getValue(ijk.offsetBy(0, 1, 0)), base),
                                            faceRow(accessor.getValue(ijk.offsetBy(0, 0, -1)), base),
                                            faceRow(accessor.getValue(ijk.offsetBy(0, 0, 1)), base)};
-            const ScalarT boundaryValue = boundary ? boundary[gridIdx] : ScalarT(0);
+            const ScalarT boundaryValue = boundary ? boundary[batchIdx] : ScalarT(0);
             for (int64_t c = 0; c < channels; ++c) {
-                const ScalarT center = in[featureIdx * channels + c];
+                const ScalarT center = in[voxelIdx * channels + c];
                 const ScalarT inactive =
                     boundary ? (center < ScalarT(0) ? -boundaryValue : boundaryValue) : center;
                 // Summed in face order (-x,+x,-y,+y,-z,+z), then scaled by 1/6.
@@ -68,7 +68,7 @@ laplacianPass(const GridBatchData &batchHdl,
                 const ScalarT faceMean = sum * (ScalarT(1) / ScalarT(6));
                 // (1 - w) * center + w * mean rather than center + w * (mean - center): at w = 1
                 // it is exactly the mean, so a large centre cannot cancel the neighbours' signal.
-                out[featureIdx * channels + c] = (ScalarT(1) - weight) * center + weight * faceMean;
+                out[voxelIdx * channels + c] = (ScalarT(1) - weight) * center + weight * faceMean;
             }
         },
         dispatch::ActiveVoxelIteration::Vbm);
@@ -80,7 +80,7 @@ JaggedTensor
 laplacianSmooth(const GridBatchData &batchHdl,
                 const JaggedTensor &field,
                 int iterations,
-                SmoothingMode mode,
+                SmoothingMode smoothingMode,
                 const std::optional<torch::Tensor> &boundaryValues) {
     TORCH_CHECK_VALUE(
         field.ldim() == 1,
@@ -137,7 +137,7 @@ laplacianSmooth(const GridBatchData &batchHdl,
 
     // Taubin alternates a shrinking pass (0.5) with a slightly stronger inflating one (-0.53), so
     // volume is preserved; mean-curvature flow is one pass of weight 1.
-    const bool taubin       = mode == SmoothingMode::TAUBIN;
+    const bool taubin       = smoothingMode == SmoothingMode::TAUBIN;
     const int64_t numPasses = int64_t(iterations) * (taubin ? 2 : 1);
     auto passWeight         = [taubin](int64_t pass) {
         return taubin ? (pass % 2 == 0 ? 0.5 : -0.53) : 1.0;
