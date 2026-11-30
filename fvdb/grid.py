@@ -1553,9 +1553,9 @@ class Grid:
               Godunov update reads them as a zero level and redistances toward them, and smoothing
               blends them -- prune such voxels first when you can.
             * Features thinner than a voxel cannot be resolved. With ``smooth=0`` the input's zero
-              crossings are kept for one-voxel slabs and rods, but a slab thinner than a voxel that is
-              off-centre on its single interior voxel layer drifts toward that layer by up to about
-              0.3 voxels over repeated calls, without flipping signs (#891).
+              crossings are kept for centred one-voxel slabs and rods, but slabs and rods thinner than a
+              voxel that sit off-centre on the voxel lattice drift by up to 0.09 voxels per call, levelling
+              off near 0.3 voxels over repeated calls, without flipping signs (#891).
             * Voxels must be isotropic (``ValueError`` otherwise). CUDA only; ``float32`` or
               ``float64``.
         """
