@@ -1639,7 +1639,9 @@ class Grid:
                 sdf = grid.laplacian_smooth(sdf, iterations=n, boundary_value=band * grid.voxel_size[0].item())
                 sdf = grid.reinitialize_sdf(sdf, band=band)
 
-            See :func:`fvdb.functional.laplacian_smooth_batch` for details.
+            Reading :attr:`voxel_size` costs one host-device synchronization; a Python number for
+            ``boundary_value`` adds none. See :func:`fvdb.functional.laplacian_smooth_batch` for
+            details.
 
         .. seealso:: :meth:`GridBatch.laplacian_smooth`
         """

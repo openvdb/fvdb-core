@@ -28,9 +28,9 @@ faceRow(uint64_t valueIndex, int64_t rowBase) {
     return valueIndex ? rowBase + int64_t(valueIndex) : int64_t(-1);
 }
 
-// One umbrella-Laplacian pass over every active voxel of the batch, out = in + weight * (faceMean -
-// in), per channel. Double-buffered (in != out) so neighbour reads see the pre-pass field. One
-// thread per active voxel through the batch's VoxelBlockManagers.
+// One umbrella-Laplacian pass over every active voxel of the batch, out = (1 - weight) * in +
+// weight * faceMean, per channel. Double-buffered (in != out) so neighbour reads see the pre-pass
+// field. One thread per active voxel through the batch's VoxelBlockManagers.
 template <typename ScalarT>
 void
 laplacianPass(const GridBatchData &batchHdl,

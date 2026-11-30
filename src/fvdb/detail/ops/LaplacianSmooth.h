@@ -35,8 +35,9 @@ enum class SmoothingMode : int32_t {
 /// history (the Python wrappers warn when the input requires grad).
 ///
 /// Synchronization: none for a single grid or for a batch field that shares the grid's offsets
-/// (built with GridBatch.jagged_like or returned by an op on this grid), given host boundary
-/// values. A batch field with its own offsets tensor costs one synchronization to check its
+/// tensor, given host boundary values. A field shares it when built with GridBatch.jagged_like, or
+/// when it comes from such a field (this op and reinitializeSdf return their input field's
+/// offsets). A batch field with its own offsets tensor costs one synchronization to check its
 /// per-grid split, and device boundary values cost one to validate.
 ///
 /// @param batchHdl        Grid batch defining the sparse topology.

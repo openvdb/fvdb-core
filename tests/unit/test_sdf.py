@@ -618,6 +618,24 @@ class ReinitializeSdfTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "each grid"):
             gb.rebuild_narrow_band(swapped, band=self.band)
 
+    def test_rebuild_rejects_wrong_list_count_for_one_grid(self):
+        """One grid, two lists, matching total rows: rejected before padding reads past the first list."""
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([self.grid.ijk]), voxel_sizes=self.vx, origins=0.0)
+        n = self.grid.num_voxels
+        two_lists = fvdb.JaggedTensor(
+            [torch.ones(n // 2, device=self.device), -torch.ones(n - n // 2, device=self.device)]
+        )
+        for pad in (True, False):
+            with self.subTest(pad=pad):
+                with self.assertRaises(ValueError):
+                    gb.rebuild_narrow_band(two_lists, band=self.band, pad=pad)
+
+    def test_rebuild_rejects_field_on_another_device(self):
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([self.grid.ijk]), voxel_sizes=self.vx, origins=0.0)
+        field = fvdb.JaggedTensor([torch.ones(self.grid.num_voxels)])  # CPU field, CUDA grid
+        with self.assertRaisesRegex(RuntimeError, "same device"):
+            gb.rebuild_narrow_band(field, band=self.band)
+
     def test_options_after_band_are_keyword_only(self):
         """Calls written for the removed smooth/smoothing positions must fail, not rebind to order."""
         field = self.analytic.clamp(-self.bw, self.bw)

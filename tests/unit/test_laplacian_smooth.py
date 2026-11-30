@@ -244,6 +244,8 @@ class LaplacianSmoothTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.grid.laplacian_smooth(torch.zeros(n, dtype=torch.int32, device=self.device))
         with self.assertRaises(TypeError):
+            self.grid.laplacian_smooth([0.0] * n)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
             self.grid.laplacian_smooth(self.sdf, smoothing_mode="taubin")  # type: ignore[arg-type]
         gb = fvdb.GridBatch.from_points(
             fvdb.JaggedTensor([self._cube_points(4), self._cube_points(3)]), voxel_sizes=self.vx

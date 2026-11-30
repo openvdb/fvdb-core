@@ -31,7 +31,7 @@ fVDB Version History
   max instead of materializing a per-voxel mask (#796).
 - Fixed `GridBatch.reinitialize_sdf` and `rebuild_narrow_band` accepting a field whose rows are split between grids
   differently from the grid batch, which redistanced and pruned against the wrong grid's rows. Such a field now
-  raises `ValueError`. A field built from the grid passes without a device synchronization.
+  raises `ValueError`. The check adds no device synchronization for a field built from the grid.
 - Added `laplacian_smooth` on `Grid`, `GridBatch` and `fvdb.functional`: umbrella-Laplacian smoothing of any
   per-voxel field (`(N,)` or `(N, C)`) with the `SmoothingMode.MEAN_CURVATURE` or `SmoothingMode.TAUBIN`
   schedule. Inactive face neighbours either contribute nothing (zero flux, the default) or, given a
@@ -40,10 +40,11 @@ fVDB Version History
 - **Breaking:** Removed the `smooth` and `smoothing` arguments from `reinitialize_sdf` and `rebuild_narrow_band`
   (`Grid`, `GridBatch` and `fvdb.functional`), and made their arguments after `band` keyword-only so old
   positional calls fail instead of rebinding. `reinitialize_sdf(field, band, smooth=n, smoothing=mode)` is now
-  `reinitialize_sdf`, then `laplacian_smooth(sdf, iterations=n, smoothing_mode=mode,
-  boundary_value=band * voxel_size)`, then `reinitialize_sdf` again. `rebuild_narrow_band(field, band, smooth=n, smoothing=mode)` is now
-  `rebuild_narrow_band(field, band, prune=False)`, the same `laplacian_smooth` on the returned grid, then
-  `rebuild_narrow_band(sdf, band, pad=False)` on that grid.
+  `reinitialize_sdf`, then `laplacian_smooth(sdf, iterations=n, smoothing_mode=mode, boundary_value=b)` with
+  `b = band * voxel_size` (`boundary_values=` on a batch, one per grid), then `reinitialize_sdf` again.
+  `rebuild_narrow_band(field, band, smooth=n, smoothing=mode)` is now `rebuild_narrow_band(field, band,
+  prune=False)`, the same `laplacian_smooth` on the returned grid, then `rebuild_narrow_band(sdf, band, pad=False)`
+  on that grid.
 
 ## Version 0.6.0 - September 18, 2026
 

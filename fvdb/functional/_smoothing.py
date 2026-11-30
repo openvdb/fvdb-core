@@ -98,11 +98,13 @@ def laplacian_smooth_batch(
           damp a field that alternates sign from voxel to voxel. Use :attr:`~fvdb.SmoothingMode.TAUBIN`
           for such data.
         * The weights are uniform and do not depend on the voxel size. NaN/Inf values are not
-          rejected and spread to their face neighbours each pass. Not differentiable (an input that
-          requires grad gets a warning). CUDA only.
-        * Synchronization: none when ``field`` shares the grid's offsets (built with
-          :meth:`~fvdb.GridBatch.jagged_like` or returned by an op on this grid) and
-          ``boundary_values`` are Python numbers or a host tensor. :meth:`~fvdb.GridBatch.voxel_size_at`
+          rejected and spread to their face neighbours each pass. Not differentiable: an input that
+          requires grad raises a ``UserWarning`` (shown according to Python's warning filters). CUDA
+          only.
+        * Synchronization: none when ``field`` shares the grid's offsets and ``boundary_values`` are
+          Python numbers or a host tensor. A field shares them when it is built with
+          :meth:`~fvdb.GridBatch.jagged_like`, or comes from such a field: ``laplacian_smooth`` and
+          ``reinitialize_sdf`` return their input field's offsets. :meth:`~fvdb.GridBatch.voxel_size_at`
           reads the host copy of a grid's voxel size, so the recipe above stays sync-free;
           ``grid.voxel_sizes`` is on the device. A batch field with its own offsets (for example
           one assembled from a list of tensors) costs one synchronization to check its per-grid
@@ -143,6 +145,8 @@ def laplacian_smooth_single(
 
     .. seealso:: :func:`laplacian_smooth_batch`, :func:`reinitialize_sdf_single`
     """
+    if not isinstance(field, torch.Tensor):
+        raise TypeError(f"field must be a torch.Tensor, got {type(field).__name__}")
     _warn_if_requires_grad(field)
     boundary = _boundary_values(boundary_value, 1)
     if field.dim() > 0 and field.shape[0] == grid.num_voxels and field.device == grid.device:

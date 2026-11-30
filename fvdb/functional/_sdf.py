@@ -35,17 +35,20 @@ def _validated_scalar_field(field: torch.Tensor, num_voxels: int) -> torch.Tenso
 def _check_field_split(grid: GridBatch, field: JaggedTensor) -> None:
     """Raise unless ``field`` splits its rows between grids exactly as ``grid`` does.
 
-    Python counterpart of the C++ ops' check, needed before padding, which indexes rows by
-    ``field.joffsets``. A field built from the grid shares its offsets tensor and passes without
-    device work; a field with its own offsets is compared on the device (one synchronization)."""
-    if grid.grid_count <= 1:
-        return
+    Python counterpart of the C++ ops' check (same order: device, list count, split), needed before
+    padding, which indexes rows by ``field.joffsets``. A field built from the grid shares its
+    offsets tensor and passes without device work; a field with its own offsets is compared on the
+    device (one synchronization)."""
+    if field.device != grid.device:  # RuntimeError, as GridBatchData::checkDevice raises
+        raise RuntimeError(
+            f"All tensors must be on the same device ({grid.device}) as index grid but got {field.device}"
+        )
     field_offsets, grid_offsets = field.joffsets, grid.joffsets
-    if field_offsets.shape == grid_offsets.shape and field_offsets.data_ptr() == grid_offsets.data_ptr():
+    if field_offsets.shape != grid_offsets.shape:
+        raise ValueError(f"field has {field_offsets.shape[0] - 1} lists but the grid batch has {grid.grid_count} grids")
+    if grid.grid_count <= 1 or field_offsets is grid_offsets:
         return
-    if field_offsets.shape != grid_offsets.shape or not torch.equal(
-        field_offsets.to(grid_offsets.device), grid_offsets
-    ):
+    if not torch.equal(field_offsets, grid_offsets):
         raise ValueError("field must have one row per voxel of each grid in the batch")
 
 
@@ -269,8 +272,8 @@ def rebuild_narrow_band_batch(
     # per-grid narrow-band half-width; voxel size may vary across the batch
     band_width = band * grid.voxel_sizes[:, 0]
     field = field.jagged_like(_validated_scalar_field(field.jdata, grid.total_voxels))
-    _check_field_split(grid, field)
-    if pad:
+    if pad:  # without padding, reinitialize_sdf_batch checks the split in C++
+        _check_field_split(grid, field)
         grid, field = _pad_with_sign_batch(grid, field, band, band_width)
     phi = reinitialize_sdf_batch(grid, field, band, order=order, redistance_iters=redistance_iters)
     if not prune:
