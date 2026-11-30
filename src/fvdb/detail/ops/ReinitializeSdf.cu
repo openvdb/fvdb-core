@@ -389,37 +389,6 @@ runReinit(OnIndexGridT *grid,
         }
     };
 
-    auto redistance = [&](const ScalarT *phi0, ScalarT *scratch, int iters) {
-        const ScalarT one = 1, zero = 0;
-        if (order <= 1) { // forward Euler, ping-pong between phi and scratch
-            ScalarT *source = phi, *destination = scratch;
-            for (int it = 0; it < iters; ++it) {
-                runStage(phi0, source, source, one, zero, one, destination);
-                std::swap(source, destination);
-            }
-            if (source != phi)
-                C10_CUDA_CHECK(
-                    cudaMemcpyAsync(phi, source, fieldBytes, cudaMemcpyDeviceToDevice, stream));
-        } else if (order == 2) { // Heun (TVD-RK2) in SSP form: two buffers
-            for (int it = 0; it < iters; ++it) {
-                runStage(phi0, phi, phi, one, zero, one, scratch);
-                runStage(phi0, scratch, phi, ScalarT(0.5), ScalarT(0.5), ScalarT(0.5), phi);
-            }
-        } else { // Shu-Osher TVD-RK3: three buffers
-            for (int it = 0; it < iters; ++it) {
-                runStage(phi0, phi, phi, one, zero, one, scratch);
-                runStage(phi0, scratch, phi, ScalarT(0.75), ScalarT(0.25), ScalarT(0.25), scratchB);
-                runStage(phi0,
-                         scratchB,
-                         phi,
-                         ScalarT(1.0 / 3.0),
-                         ScalarT(2.0 / 3.0),
-                         ScalarT(2.0 / 3.0),
-                         phi);
-            }
-        }
-    };
-
     // Information travels at most 0.4 dx per sweep and the Peng sign roughly halves that near the
     // interface, so a full band needs about 5*band sweeps; 6*band leaves a convergence margin. The
     // subcell anchor makes extra sweeps harmless, so this errs long (a step input on a band-3
@@ -427,7 +396,34 @@ runReinit(OnIndexGridT *grid,
     const int defaultIters = int(std::min<int64_t>(std::max<int64_t>(20, 6 * int64_t(band)),
                                                    std::numeric_limits<int>::max()));
     const int iters        = redistanceIters > 0 ? redistanceIters : defaultIters;
-    redistance(field, scratchA, iters);
+    const ScalarT one = 1, zero = 0;
+    if (order <= 1) { // forward Euler, ping-pong between phi and scratchA
+        ScalarT *source = phi, *destination = scratchA;
+        for (int it = 0; it < iters; ++it) {
+            runStage(field, source, source, one, zero, one, destination);
+            std::swap(source, destination);
+        }
+        if (source != phi)
+            C10_CUDA_CHECK(
+                cudaMemcpyAsync(phi, source, fieldBytes, cudaMemcpyDeviceToDevice, stream));
+    } else if (order == 2) { // Heun (TVD-RK2) in SSP form: two buffers
+        for (int it = 0; it < iters; ++it) {
+            runStage(field, phi, phi, one, zero, one, scratchA);
+            runStage(field, scratchA, phi, ScalarT(0.5), ScalarT(0.5), ScalarT(0.5), phi);
+        }
+    } else { // Shu-Osher TVD-RK3: three buffers
+        for (int it = 0; it < iters; ++it) {
+            runStage(field, phi, phi, one, zero, one, scratchA);
+            runStage(field, scratchA, phi, ScalarT(0.75), ScalarT(0.25), ScalarT(0.25), scratchB);
+            runStage(field,
+                     scratchB,
+                     phi,
+                     ScalarT(1.0 / 3.0),
+                     ScalarT(2.0 / 3.0),
+                     ScalarT(2.0 / 3.0),
+                     phi);
+        }
+    }
 }
 
 template <typename ScalarT>

@@ -9,8 +9,6 @@
 
 #include <torch/types.h>
 
-#include <cstdint>
-
 namespace fvdb {
 namespace detail {
 namespace ops {

@@ -13,7 +13,6 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cstdint>
-#include <vector>
 
 namespace fvdb {
 namespace detail {
@@ -101,6 +100,9 @@ laplacianSmooth(const GridBatchData &batchHdl,
     TORCH_CHECK(field.device().is_cuda(), "laplacian_smooth currently requires a CUDA device");
     TORCH_CHECK_TYPE(data.scalar_type() == torch::kFloat32 || data.scalar_type() == torch::kFloat64,
                      "laplacian_smooth supports float32 or float64 fields");
+    if (data.requires_grad()) {
+        TORCH_WARN_ONCE("laplacian_smooth is not differentiable; the result has no gradient");
+    }
 
     torch::Tensor boundary;
     if (boundaryValues.has_value()) {
@@ -114,8 +116,8 @@ laplacianSmooth(const GridBatchData &batchHdl,
                           " grids");
         TORCH_CHECK_VALUE(values.is_floating_point(), "boundary values must be floating point");
         if (values.device().is_cpu()) {
-            // Validate on the host and upload asynchronously from pinned memory, so the common
-            // case (values passed from Python) adds no host-device synchronization.
+            // Validate on the host and upload asynchronously from pinned memory, so Python numbers
+            // and host tensors add no host-device synchronization.
             const torch::Tensor host = values.to(data.scalar_type()).contiguous();
             TORCH_CHECK_VALUE((torch::isfinite(host) & (host >= 0)).all().item<bool>(),
                               "boundary values must be finite and non-negative");
@@ -123,6 +125,7 @@ laplacianSmooth(const GridBatchData &batchHdl,
         } else {
             TORCH_CHECK_VALUE(values.device() == data.device(),
                               "boundary values must be on the host or the field's device");
+            // Validating on the device costs one synchronization.
             boundary = values.to(data.scalar_type()).contiguous();
             if (boundary.numel() > 0) {
                 TORCH_CHECK_VALUE((torch::isfinite(boundary) & (boundary >= 0)).all().item<bool>(),
@@ -131,31 +134,29 @@ laplacianSmooth(const GridBatchData &batchHdl,
         }
     }
 
-    // Per-pass weights, applied in order.
-    std::vector<double> weights;
-    for (int i = 0; i < iterations; ++i) {
-        if (mode == SmoothingMode::TAUBIN) {
-            weights.push_back(0.5);   // shrink
-            weights.push_back(-0.53); // inflate slightly more, so volume is preserved
-        } else {
-            weights.push_back(1.0);
-        }
-    }
+    // Taubin alternates a shrinking pass (0.5) with a slightly stronger inflating one (-0.53), so
+    // volume is preserved; mean-curvature flow is one pass of weight 1.
+    const bool taubin       = mode == SmoothingMode::TAUBIN;
+    const int64_t numPasses = int64_t(iterations) * (taubin ? 2 : 1);
+    auto passWeight         = [taubin](int64_t pass) {
+        return taubin ? (pass % 2 == 0 ? 0.5 : -0.53) : 1.0;
+    };
 
     const torch::Tensor input = data.contiguous();
     torch::Tensor out         = torch::empty_like(input);
     const int64_t channels    = input.dim() == 2 ? input.size(1) : 1;
-    if (weights.empty() || input.numel() == 0) {
+    // The output carries the grid's own per-grid offsets: the checks above match only the total
+    // row count and the number of grids, not how the rows are split between them.
+    if (numPasses == 0 || input.numel() == 0) {
         out.copy_(input);
-        return field.jagged_like(out);
+        return batchHdl.jaggedTensor(out);
     }
 
     c10::cuda::CUDAGuard deviceGuard(batchHdl.device());
     // Ping-pong between `out` and one scratch buffer, choosing the first destination so the last
     // pass lands in `out`. The first pass reads the input directly, so a single pass needs no
     // scratch.
-    const int64_t numPasses = int64_t(weights.size());
-    torch::Tensor scratch   = numPasses > 1 ? torch::empty_like(input) : torch::Tensor();
+    torch::Tensor scratch = numPasses > 1 ? torch::empty_like(input) : torch::Tensor();
     AT_DISPATCH_FLOATING_TYPES(input.scalar_type(), "laplacianSmooth", [&] {
         const scalar_t *boundaryPtr = boundary.defined() ? boundary.data_ptr<scalar_t>() : nullptr;
         const scalar_t *source      = input.data_ptr<scalar_t>();
@@ -164,11 +165,11 @@ laplacianSmooth(const GridBatchData &batchHdl,
                                         ? out.data_ptr<scalar_t>()
                                         : scratch.data_ptr<scalar_t>();
             laplacianPass<scalar_t>(
-                batchHdl, source, destination, channels, scalar_t(weights[pass]), boundaryPtr);
+                batchHdl, source, destination, channels, scalar_t(passWeight(pass)), boundaryPtr);
             source = destination;
         }
     });
-    return field.jagged_like(out);
+    return batchHdl.jaggedTensor(out);
 }
 
 } // namespace ops

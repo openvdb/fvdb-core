@@ -88,7 +88,7 @@ def _pad_with_sign_batch(
 
 
 # ---------------------------------------------------------------------------
-#  reinitialize_sdf  (fixed-topology redistance + de-staircase)
+#  reinitialize_sdf  (fixed-topology redistance)
 # ---------------------------------------------------------------------------
 
 

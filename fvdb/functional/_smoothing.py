@@ -89,7 +89,12 @@ def laplacian_smooth_batch(
         * With ``w = 1`` the update replaces each voxel with its neighbour mean, which does not
           damp a field that alternates sign from voxel to voxel. Use :attr:`~fvdb.SmoothingMode.TAUBIN`
           for such data.
-        * The weights are uniform and do not depend on the voxel size. Not differentiable. CUDA only.
+        * The weights are uniform and do not depend on the voxel size. NaN/Inf values are not
+          rejected and spread to their face neighbours each pass. Not differentiable (an input that
+          requires grad gets a one-time warning). CUDA only.
+        * ``boundary_value`` given as Python numbers or a host tensor adds no host-device
+          synchronization; a device tensor, such as one derived from ``grid.voxel_sizes``, costs
+          one.
 
     .. seealso:: :func:`laplacian_smooth_single`, :func:`reinitialize_sdf_batch`
     """

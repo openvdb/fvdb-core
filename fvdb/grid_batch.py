@@ -1097,10 +1097,10 @@ class GridBatch:
               result is the constant ``-/+band*vx`` and :meth:`rebuild_narrow_band` returns an empty
               band for that grid, which is correct for e.g. a tile that lies entirely inside an
               object.
-            * Inactive neighbours read as ``+/-band*vx`` using the adjacent voxel's frozen sign. Both
-              filled solids (interior active) and narrow bands whose interior is inactive are valid
-              inputs. Leave no-data voxels
-              *inactive* rather than assigning them NaN/Inf values.
+            * Inactive neighbours read as ``+/-band*vx`` using the adjacent voxel's frozen sign.
+              Both filled solids (interior active) and narrow bands whose interior is inactive are
+              valid inputs. Leave no-data voxels *inactive* rather than assigning them NaN/Inf
+              values.
             * Voxels whose value is exactly ``0`` have a zero frozen sign and are left at ``0`` by the
               redistance (a no-data pass-through; :meth:`ray_implicit_intersection` treats exact
               ``0`` as a gap). They do not make their neighbours interface cells, but the neighbours'
