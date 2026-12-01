@@ -8,7 +8,6 @@
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/math/Math.h>
-#include <nanovdb/tools/cuda/VoxelBlockManager.cuh>
 
 #include <ATen/Dispatch.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -17,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -27,15 +27,16 @@ namespace ops {
 
 namespace {
 
-using OnIndexGridT = nanovdb::NanoGrid<nanovdb::ValueOnIndex>;
+using OnIndexGridT  = nanovdb::NanoGrid<nanovdb::ValueOnIndex>;
+using GridAccessorT = decltype(std::declval<const OnIndexGridT &>().getAccessor());
 
-// The stencil kernels iterate the grid's cached VoxelBlockManager (GridBatchData::vbmAt) in the
-// same shape as forEachActiveVoxelVbmCUDA, and share its launch constants: 256-thread CUDA blocks,
-// each group of VbmCache::kBlockWidth threads takes one VBM block per grid-stride step, and every
-// thread decodes its voxel in registers. The 256-thread launch bound leaves each thread up to 255
-// registers (a 512-wide bound caps it at 128).
-constexpr int kStencilBlockDim       = ::fvdb::_private::kVbmForEachBlockDim;
-constexpr int kVbmBlocksPerCudaBlock = ::fvdb::_private::kVbmBlocksPerCudaBlock;
+// The stencil kernel iterates the whole batch through its cached VoxelBlockManagers
+// (GridBatchData::vbm) with forEachBatchVbmVoxel, one launch per RK stage for every grid, and is
+// launched by launchBatchVbmKernel: 256-thread CUDA blocks, each group of VbmCache::kBlockWidth
+// threads takes one VBM block per grid-stride step, and every thread decodes its voxel in
+// registers. The 256-thread launch bound leaves each thread up to 255 registers (a 512-wide bound
+// caps it at 128).
+constexpr int kStencilBlockDim = ::fvdb::_private::kVbmForEachBlockDim;
 
 // Sign-aware read of a face neighbour. Value buffers are indexed by `valueIndex - 1`: an IndexGrid
 // numbers active voxels from 1 and reserves 0 for its single background slot, so a face index of 0
@@ -108,54 +109,39 @@ faceIndicesAt(AccessorT &accessor, const nanovdb::Coord &coord, uint64_t faceInd
     faceIndexOut[5] = accessor.getValue(coord.offsetBy(0, 0, 1));
 }
 
-// Calls body(centerCoord, centerIndex, faceIndex, accessor) once for every active voxel of `grid`:
-// `centerIndex` is the voxel's value index (1-based; value buffers are read at centerIndex - 1) and
-// `faceIndex[6]` holds its 6 face-neighbour value indices (-x,+x,-y,+y,-z,+z; 0 = inactive). Grid
-// stride over the VBM blocks; launch with stencilLaunchBlocks(vbm) blocks of kStencilBlockDim.
-// Neighbour VALUES must be read through `faceValue` (above), never `field[faceIndex[k] - 1]`
-// directly, so that inactive neighbours get a sign-aware boundary value.
-template <typename BodyT>
+// Calls body(centerCoord, centerIndex, faceIndex, accessor, rowBase, voxelSize) once for every
+// active voxel of every grid of the batch. `centerIndex` is the voxel's value index in its grid
+// (1-based) and `faceIndex[6]` holds its 6 face-neighbour value indices in the same grid
+// (-x,+x,-y,+y,-z,+z; 0 = inactive), so a grid's value buffers are read at `buffer + rowBase`,
+// index - 1, where `rowBase` is the grid's first row in the batch. `voxelSize` is the grid's
+// (isotropic) voxel size, read from its metadata on the device. Launch through
+// launchBatchVbmKernel. Neighbour VALUES must be read through `faceValue` (above), never
+// `field[faceIndex[k] - 1]` directly, so that inactive neighbours get a sign-aware boundary value.
+template <typename ScalarT, typename BodyT>
+    requires std::floating_point<ScalarT> && std::invocable<BodyT &,
+                                                            const nanovdb::Coord &,
+                                                            uint64_t,
+                                                            const uint64_t *,
+                                                            GridAccessorT &,
+                                                            int64_t,
+                                                            ScalarT>
 __device__ inline void
-forEachVoxelWithFaces(const OnIndexGridT *grid, const GridVbm &vbm, BodyT &&body) {
-    using VoxelBlockManagerT = nanovdb::tools::cuda::VoxelBlockManager<VbmCache::kLog2BlockWidth>;
-    const int slot           = int(threadIdx.x) & (VbmCache::kBlockWidth - 1);
-    const uint64_t stride    = uint64_t(gridDim.x) * kVbmBlocksPerCudaBlock;
-    auto accessor            = grid->getAccessor();
-    for (uint64_t block =
-             uint64_t(blockIdx.x) * kVbmBlocksPerCudaBlock + threadIdx.x / VbmCache::kBlockWidth;
-         block < vbm.blockCount;
-         block += stride) {
-        const uint64_t blockFirstOffset = vbm.firstOffset + block * VbmCache::kBlockWidth;
-        if (blockFirstOffset + slot > vbm.lastOffset)
-            continue; // past the last voxel in the grid's partial last block
-        uint32_t leafIndex;
-        uint16_t voxelOffset;
-        VoxelBlockManagerT::template decodeInverseMap<nanovdb::ValueOnIndex>(
-            grid,
-            vbm.firstLeafID[block],
-            &vbm.jumpMap[block * VbmCache::kJumpMapWordCount],
-            blockFirstOffset,
-            slot,
-            leafIndex,
-            voxelOffset);
-        if (leafIndex == VoxelBlockManagerT::UnusedLeafIndex)
-            continue; // defensive; the lastOffset guard above makes this unreachable
-        const auto &leaf                 = grid->tree().template getFirstNode<0>()[leafIndex];
-        const nanovdb::Coord centerCoord = leaf.offsetToGlobalCoord(voxelOffset);
-        const uint64_t centerIndex       = leaf.getValue(voxelOffset);
-        uint64_t faceIndex[6];
-        faceIndicesAt(accessor, centerCoord, faceIndex);
-        body(centerCoord, centerIndex, static_cast<const uint64_t *>(faceIndex), accessor);
-    }
-}
-
-// Number of kStencilBlockDim-thread CUDA blocks that covers every VBM block of the grid in one
-// grid-stride step.
-inline uint32_t
-stencilLaunchBlocks(const GridVbm &vbm) {
-    const uint64_t cudaBlocks =
-        (uint64_t(vbm.blockCount) + kVbmBlocksPerCudaBlock - 1) / kVbmBlocksPerCudaBlock;
-    return uint32_t(std::min<uint64_t>(cudaBlocks, std::numeric_limits<int32_t>::max()));
+forEachBatchVoxelWithFaces(const BatchVbm &vbm, const BatchVbmLayout &layout, BodyT &&body) {
+    ::fvdb::_private::forEachBatchVbmVoxel(
+        vbm, layout, [&](uint32_t gridIdx, const nanovdb::Coord &centerCoord, int64_t row) {
+            auto accessor              = layout.acc.grid(gridIdx)->getAccessor();
+            const int64_t rowBase      = layout.voxelOffsets[gridIdx];
+            const uint64_t centerIndex = uint64_t(row - rowBase) + 1;
+            uint64_t faceIndex[6];
+            faceIndicesAt(accessor, centerCoord, faceIndex);
+            const ScalarT voxelSize = static_cast<ScalarT>(layout.acc.voxelSize(gridIdx)[0]);
+            body(centerCoord,
+                 centerIndex,
+                 static_cast<const uint64_t *>(faceIndex),
+                 accessor,
+                 rowBase,
+                 voxelSize);
+        });
 }
 
 __device__ inline nanovdb::Coord
@@ -276,35 +262,43 @@ upwind(ScalarT backwardDiff, ScalarT forwardDiff, ScalarT sign) {
 // the value to D from either side and keeps the zero crossing where phi0 put it.
 // `outField` must not alias `stageField` (its neighbours are read) but may alias `baseField` (read
 // at the centre only).
+// Every grid of the batch advances by one stage per launch; each voxel takes its grid's voxel size,
+// band width (band voxels) and time step (0.4 voxels).
 template <typename ScalarT>
+    requires std::floating_point<ScalarT>
 __global__ void __launch_bounds__(kStencilBlockDim)
-rkStageFusedKernel(const OnIndexGridT *grid,
-                   const GridVbm vbm,
+rkStageFusedKernel(const BatchVbm vbm,
+                   const BatchVbmLayout layout,
                    const ScalarT *phi0,
                    const ScalarT *stageField,
                    const ScalarT *baseField,
                    ScalarT baseCoeff,
                    ScalarT stageCoeff,
                    ScalarT rhsCoeff,
-                   ScalarT timeStep,
-                   ScalarT voxelSize,
-                   ScalarT bandWidth,
+                   int band,
                    ScalarT *outField) {
-    forEachVoxelWithFaces(
-        grid,
+    forEachBatchVoxelWithFaces<ScalarT>(
         vbm,
+        layout,
         [&](const nanovdb::Coord &centerCoord,
             uint64_t centerIndex,
             const uint64_t *faceIndex,
-            auto &accessor) {
-            const int64_t bufferIndex = int64_t(centerIndex) - 1;
+            auto &accessor,
+            int64_t rowBase,
+            ScalarT voxelSize) {
+            // This grid's slices of the batch buffers, indexed by value index - 1.
+            const ScalarT *gridPhi0   = phi0 + rowBase;
+            const ScalarT *gridStage  = stageField + rowBase;
+            const ScalarT bandWidth   = static_cast<ScalarT>(band) * voxelSize;
+            const ScalarT timeStep    = ScalarT(0.4) * voxelSize;
+            const int64_t bufferIndex = rowBase + int64_t(centerIndex) - 1;
             const ScalarT phi0Center  = phi0[bufferIndex];
             const ScalarT stageCenter = stageField[bufferIndex];
-            VBM_FACE_VALUES(phi0Faces, phi0, phi0Center, bandWidth);
+            VBM_FACE_VALUES(phi0Faces, gridPhi0, phi0Center, bandWidth);
 
             ScalarT rhs;
             if (isInterfaceCell<ScalarT>(phi0Center, phi0Faces)) {
-                const ScalarT distance = interfaceDistance<ScalarT>(phi0,
+                const ScalarT distance = interfaceDistance<ScalarT>(gridPhi0,
                                                                     phi0Center,
                                                                     phi0Faces,
                                                                     faceIndex,
@@ -318,7 +312,7 @@ rkStageFusedKernel(const OnIndexGridT *grid,
                 // Match upwind's frozen sign even if an RK stage crosses zero. For clamped stage
                 // values, inactive faces then remain downwind instead of introducing a spurious
                 // boundary slope.
-                VBM_FACE_VALUES(stageFaces, stageField, frozenSign, bandWidth);
+                VBM_FACE_VALUES(stageFaces, gridStage, frozenSign, bandWidth);
                 const ScalarT gradientMagnitude =
                     nanovdb::math::Sqrt(upwind<ScalarT>((stageCenter - stageFaces[0]) / voxelSize,
                                                         (stageFaces[1] - stageCenter) / voxelSize,
@@ -338,33 +332,33 @@ rkStageFusedKernel(const OnIndexGridT *grid,
         });
 }
 
-// Redistance (|grad phi| = 1) one grid's field, in place in `phi`.
+// Redistance (|grad phi| = 1) the whole batch's field, in place in `phi`, with one launch per RK
+// stage covering every grid.
 //
-// Memory: `phi` is the caller's output slice and `field` (the untouched input slice) doubles as
-// the frozen phi0, so the solve needs only the scratch below, each `numVoxels` long:
+// Memory: `phi` is the caller's output and `field` (the untouched input) doubles as the frozen
+// phi0, so the solve needs only the scratch below, each the batch's `totalVoxels` long (so peak
+// scratch scales with the whole batch, not its largest grid):
 //   * scratchA          always (RK stage / ping-pong)
 //   * scratchB          order 3 only (Shu-Osher needs phi^n and two stages live at once)
 // Inactive neighbours are resolved by `faceValue` to +/-bandWidth using the frozen sign for Godunov
 // updates and the phi0 centre sign for the frozen interface data, so a narrow band with an inactive
 // interior is treated as continuing inward, not as exterior.
 template <typename ScalarT>
+    requires std::floating_point<ScalarT>
 void
-runReinit(OnIndexGridT *grid,
-          const GridVbm &vbm,
+runReinit(const GridBatchData &batchHdl,
           const ScalarT *field,
           ScalarT *phi,
           ScalarT *scratchA,
           ScalarT *scratchB,
-          int64_t numVoxels,
-          ScalarT voxelSize,
-          ScalarT bandWidth,
+          int64_t totalVoxels,
           int band,
           int order,
-          int redistanceIters,
-          cudaStream_t stream) {
-    const uint32_t launchBlocks = stencilLaunchBlocks(vbm);
-    const ScalarT timeStep      = ScalarT(0.4) * voxelSize;
-    const size_t fieldBytes     = size_t(numVoxels) * sizeof(ScalarT);
+          int redistanceIters) {
+    // The stage kernels run on the current stream (launchBatchVbmKernel looks it up), so the final
+    // copy below must use it too.
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream(batchHdl.device().index()).stream();
+    const size_t fieldBytes   = size_t(totalVoxels) * sizeof(ScalarT);
 
     auto runStage = [&](const ScalarT *phi0,
                         const ScalarT *stageField,
@@ -373,21 +367,17 @@ runReinit(OnIndexGridT *grid,
                         ScalarT stageCoeff,
                         ScalarT rhsCoeff,
                         ScalarT *outField) {
-        if (launchBlocks) {
-            rkStageFusedKernel<ScalarT><<<launchBlocks, kStencilBlockDim, 0, stream>>>(grid,
-                                                                                       vbm,
-                                                                                       phi0,
-                                                                                       stageField,
-                                                                                       baseField,
-                                                                                       baseCoeff,
-                                                                                       stageCoeff,
-                                                                                       rhsCoeff,
-                                                                                       timeStep,
-                                                                                       voxelSize,
-                                                                                       bandWidth,
-                                                                                       outField);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-        }
+        // Builds the batch's VBMs on first use.
+        launchBatchVbmKernel(batchHdl,
+                             &rkStageFusedKernel<ScalarT>,
+                             phi0,
+                             stageField,
+                             baseField,
+                             baseCoeff,
+                             stageCoeff,
+                             rhsCoeff,
+                             band,
+                             outField);
     };
 
     // Information travels at most 0.4 dx per sweep and the Peng sign roughly halves that near the
@@ -428,6 +418,7 @@ runReinit(OnIndexGridT *grid,
 }
 
 template <typename ScalarT>
+    requires std::floating_point<ScalarT>
 void
 reinitializeSdfCuda(const GridBatchData &batchHdl,
                     const torch::Tensor &field,
@@ -435,23 +426,14 @@ reinitializeSdfCuda(const GridBatchData &batchHdl,
                     int band,
                     int redistanceIters,
                     int order) {
-    c10::cuda::CUDAGuard deviceGuard(batchHdl.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(batchHdl.device().index()).stream();
-    auto opts           = torch::TensorOptions().dtype(field.dtype()).device(field.device());
-
-    const ScalarT *fieldPtr = field.data_ptr<ScalarT>();
-    ScalarT *outPtr         = out.data_ptr<ScalarT>();
-
+    // The eikonal solve uses one voxel size for all three axes; an anisotropic grid would get
+    // distances silently scaled by the aspect ratio along y/z. Relative tolerance absorbs float32
+    // -> double round-off in voxel sizes that arrive from Python. Checked for every grid before
+    // any work is queued.
     for (int64_t batchIdx = 0; batchIdx < batchHdl.batchSize(); ++batchIdx) {
-        const int64_t numVoxels = batchHdl.numVoxelsAt(batchIdx);
-        if (numVoxels == 0)
+        if (batchHdl.numVoxelsAt(batchIdx) == 0)
             continue;
-        OnIndexGridT *grid        = batchHdl.deviceGridPtrAt(batchIdx);
-        const int64_t voxelOffset = batchHdl.cumVoxelsAt(batchIdx);
-        const nanovdb::Vec3d &vs  = batchHdl.voxelSizeAt(batchIdx);
-        // The eikonal solve uses one voxel size for all three axes; an anisotropic grid would get
-        // distances silently scaled by the aspect ratio along y/z. Relative tolerance absorbs
-        // float32 -> double round-off in voxel sizes that arrive from Python.
+        const nanovdb::Vec3d &vs = batchHdl.voxelSizeAt(batchIdx);
         TORCH_CHECK_VALUE(std::abs(vs[1] - vs[0]) <= 1e-6 * vs[0] &&
                               std::abs(vs[2] - vs[0]) <= 1e-6 * vs[0],
                           "reinitialize_sdf requires isotropic voxels (the eikonal solve uses a "
@@ -464,36 +446,33 @@ reinitializeSdfCuda(const GridBatchData &batchHdl,
                           ", ",
                           vs[2],
                           ")");
-        const ScalarT voxelSize = static_cast<ScalarT>(vs[0]);
-        const ScalarT bandWidth =
-            static_cast<ScalarT>(band) * voxelSize; // narrow-band half-width, world units
-
-        // The batch's cached VBM for this grid (built on first use, on this stream).
-        const GridVbm vbm = batchHdl.vbmAt(batchIdx);
-
-        const ScalarT *phi0 = fieldPtr + voxelOffset;
-        ScalarT *phi        = outPtr + voxelOffset;
-        C10_CUDA_CHECK(cudaMemcpyAsync(
-            phi, phi0, numVoxels * sizeof(ScalarT), cudaMemcpyDeviceToDevice, stream));
-
-        torch::Tensor scratchA = torch::empty({numVoxels}, opts);
-        torch::Tensor scratchB = (order >= 3) ? torch::empty({numVoxels}, opts) : torch::Tensor();
-
-        runReinit<ScalarT>(grid,
-                           vbm,
-                           phi0,
-                           phi,
-                           scratchA.data_ptr<ScalarT>(),
-                           (order >= 3) ? scratchB.data_ptr<ScalarT>() : nullptr,
-                           numVoxels,
-                           voxelSize,
-                           bandWidth,
-                           band,
-                           order,
-                           redistanceIters,
-                           stream);
-        C10_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
+
+    const int64_t totalVoxels = batchHdl.totalVoxels();
+    if (totalVoxels == 0)
+        return;
+
+    c10::cuda::CUDAGuard deviceGuard(batchHdl.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(batchHdl.device().index()).stream();
+    auto opts           = torch::TensorOptions().dtype(field.dtype()).device(field.device());
+
+    const ScalarT *fieldPtr = field.data_ptr<ScalarT>();
+    ScalarT *outPtr         = out.data_ptr<ScalarT>();
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        outPtr, fieldPtr, totalVoxels * sizeof(ScalarT), cudaMemcpyDeviceToDevice, stream));
+
+    torch::Tensor scratchA = torch::empty({totalVoxels}, opts);
+    torch::Tensor scratchB = (order >= 3) ? torch::empty({totalVoxels}, opts) : torch::Tensor();
+
+    runReinit<ScalarT>(batchHdl,
+                       fieldPtr,
+                       outPtr,
+                       scratchA.data_ptr<ScalarT>(),
+                       (order >= 3) ? scratchB.data_ptr<ScalarT>() : nullptr,
+                       totalVoxels,
+                       band,
+                       order,
+                       redistanceIters);
 }
 
 } // namespace
