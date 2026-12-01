@@ -214,21 +214,20 @@ esdfSweepBody(float dSelf,
 }
 
 // -----------------------------------------------------------------------
-// Seed kernel. Iterates *input* grid voxels (one thread per active voxel
-// via a simple per-leaf-slot launch — the input grid is typically
-// small and the seed runs once, so VBM overhead here is not worth
-// introducing). For each input voxel with weights > threshold, writes
-// `tsdf * truncation_distance` into the corresponding ESDF slot when
-// |tsdf| < 1 - eps. A saturated voxel whose slot has the wrong sign gets
-// the sentinel with the tsdf's sign. Every observed voxel also records
+// Seed kernel. Iterates *input* grid voxels with a per-leaf-slot launch
+// (one block per leaf, one thread per slot). For each input voxel with
+// weights > threshold, writes `tsdf * truncation_distance` into the
+// corresponding ESDF slot when |tsdf| < 1 - eps. A saturated voxel whose
+// slot has the wrong sign gets the sentinel with the tsdf's sign. Every observed voxel also records
 // its sign in `observedSign`, which the sweep never overrides; this
 // happens before the dirty-mask gate, so incremental calls lock the
 // signs of unchanged voxels too.
 //
-// We use per-leaf-slot iteration here (not VBM) for two reasons:
-//   1. This kernel runs once; VBM's amortization story doesn't apply.
-//   2. Per-leaf iteration gives us the leaf directly, which lets us
-//      compute the input sidecar offset without a second grid lookup.
+// The leaf scan is kept over VBM iteration because it measured faster: the
+// kernel's cost is the ESDF-grid lookup per voxel, not the iteration, and
+// through dispatch::forEachActiveVoxel(..., Vbm) on the cached input-grid VBM
+// it was 7-10% slower (TSDF grids of 0.4M and 1.9M voxels at ~55% leaf
+// occupancy, RTX PRO 6000).
 // -----------------------------------------------------------------------
 
 __global__ void

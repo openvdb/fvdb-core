@@ -65,6 +65,11 @@ constexpr uint64_t VOXELS_PER_LEAF = nanovdb::NanoTree<GridT>::LeafNodeType::NUM
 // accumulators from the base grid's (tsdf, weights, features) if the
 // voxel already exists there, otherwise zero.
 //
+// One fused pass writes every accumulator. Seeding instead with ops::inject
+// (zero-fill, then one leaf-mask copy per accumulator of base-grid weighted
+// sums) measured 8-21% slower end to end: its kernels alone are slower than
+// this one, before the extra fills and products.
+//
 // The accumulators hold weighted sums at this stage (tsdf * weight,
 // features * weight). They use the op-math type of the sidecar dtype
 // (float for fp16, double for fp64), so many rays per voxel per frame
