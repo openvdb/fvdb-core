@@ -25,10 +25,26 @@ fVDB Version History
   than a voxel that sit off-centre on the voxel lattice still drift, levelling off near 0.3 voxels (#891).
 - **Default changes:** `reinitialize_sdf` and `rebuild_narrow_band` default to `order=1` (the converged result does
   not depend on the RK order) and `redistance_iters <= 0` now means `max(20, 6*band)` instead of
-  `max(6, round(2.5*band) + 2)`. The redistance after smoothing uses the same sweep count (#796).
+  `max(6, round(2.5*band) + 2)` (#796).
 - Reduced `reinitialize_sdf` peak scratch memory from 6x the field (7x at order 2) to 2x at order 1 or 2 and 3x at
-  order 3, plus 1x when smoothing. The input tensor doubles as the frozen phi0, and the non-finite check reduces the
-  field to its min and max instead of materializing a per-voxel mask (#796).
+  order 3. The input tensor doubles as the frozen phi0, and the non-finite check reduces the field to its min and
+  max instead of materializing a per-voxel mask (#796).
+- Fixed `GridBatch.reinitialize_sdf` and `rebuild_narrow_band` accepting a field whose rows are split between grids
+  differently from the grid batch, which redistanced and pruned against the wrong grid's rows. Such a field now
+  raises `ValueError`. The check adds no device synchronization for a field built from the grid.
+- Added `laplacian_smooth` on `Grid`, `GridBatch` and `fvdb.functional`: umbrella-Laplacian smoothing of any
+  per-voxel field (`(N,)` or `(N, C)`) with the `SmoothingMode.MEAN_CURVATURE` or `SmoothingMode.TAUBIN`
+  schedule. Inactive face neighbours either contribute nothing (zero flux, the default) or, given a
+  `boundary_value` (`boundary_values` on a batch), continue the centre voxel's sign at that magnitude, which is
+  how narrow-band SDFs are smoothed.
+- **Breaking:** Removed the `smooth` and `smoothing` arguments from `reinitialize_sdf` and `rebuild_narrow_band`
+  (`Grid`, `GridBatch` and `fvdb.functional`), and made their arguments after `band` keyword-only so old
+  positional calls fail instead of rebinding. `reinitialize_sdf(field, band, smooth=n, smoothing=mode)` is now
+  `reinitialize_sdf`, then `laplacian_smooth(sdf, iterations=n, smoothing_mode=mode, boundary_value=b)` with
+  `b = band * voxel_size` (`boundary_values=` on a batch, one per grid), then `reinitialize_sdf` again.
+  `rebuild_narrow_band(field, band, smooth=n, smoothing=mode)` is now `rebuild_narrow_band(field, band,
+  prune=False)`, the same `laplacian_smooth` on the returned grid, then `rebuild_narrow_band(sdf, band, pad=False)`
+  on that grid.
 
 ## Version 0.6.0 - September 18, 2026
 

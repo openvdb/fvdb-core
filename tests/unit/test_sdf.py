@@ -120,7 +120,7 @@ class ReinitializeSdfTests(unittest.TestCase):
     def test_reinitialize_preserves_good_sdf(self):
         """Redistancing an already-correct SDF (|grad phi| = 1) should preserve it in the band."""
         field = self.analytic.clamp(-self.bw, self.bw)
-        phi = self.grid.reinitialize_sdf(field, band=self.band, smooth=0, order=3)
+        phi = self.grid.reinitialize_sdf(field, band=self.band, order=3)
         self.assertEqual(phi.shape[0], self.grid.num_voxels)
         m = self._band_mask(self.band - 1)
         err = (phi[m] - self.analytic[m]).abs()
@@ -134,7 +134,7 @@ class ReinitializeSdfTests(unittest.TestCase):
             torch.full_like(self.analytic, -self.bw),
             torch.full_like(self.analytic, self.bw),
         )
-        phi = self.grid.reinitialize_sdf(field, band=self.band, smooth=0, order=3)
+        phi = self.grid.reinitialize_sdf(field, band=self.band, order=3)
         m = self._band_mask(self.band - 1)
         err = (phi[m] - self.analytic[m]).abs()
         self.assertLess(err.mean().item(), 0.6 * self.vx)
@@ -144,14 +144,10 @@ class ReinitializeSdfTests(unittest.TestCase):
         phi = self.grid.reinitialize_sdf(field, band=self.band)
         self.assertLessEqual(phi.abs().max().item(), self.bw + 1e-4)
 
-    def test_order_and_smoothing_run(self):
+    def test_orders_run(self):
         field = self.analytic.clamp(-self.bw, self.bw)
         for order in (1, 2, 3):
             phi = self.grid.reinitialize_sdf(field, band=self.band, order=order)
-            self.assertEqual(phi.shape[0], self.grid.num_voxels)
-        # smoothing mode is selected with the SmoothingMode enum
-        for mode in (fvdb.SmoothingMode.MEAN_CURVATURE, fvdb.SmoothingMode.TAUBIN):
-            phi = self.grid.reinitialize_sdf(field, band=self.band, smooth=4, smoothing=mode)
             self.assertEqual(phi.shape[0], self.grid.num_voxels)
 
     def test_float64(self):
@@ -608,6 +604,57 @@ class ReinitializeSdfTests(unittest.TestCase):
                 with self.subTest(count=count, batch=isinstance(grid, fvdb.GridBatch)):
                     with self.assertRaisesRegex(ValueError, "one value per voxel"):
                         grid.rebuild_narrow_band(values)
+
+    def test_batch_field_with_mismatched_split_rejected(self):
+        """Right total and grid count, but rows split between grids differently from the batch."""
+        g1 = _dense_cube_grid(self.vx, half=4, device=self.device)
+        g2 = _dense_cube_grid(self.vx, half=3, device=self.device)
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([g1.ijk, g2.ijk]), voxel_sizes=self.vx, origins=0.0)
+        n1, n2 = g1.num_voxels, g2.num_voxels
+        self.assertNotEqual(n1, n2)
+        swapped = fvdb.JaggedTensor([torch.ones(n2, device=self.device), -torch.ones(n1, device=self.device)])
+        with self.assertRaisesRegex(ValueError, "each grid"):
+            gb.reinitialize_sdf(swapped, band=self.band)
+        with self.assertRaisesRegex(ValueError, "each grid"):
+            gb.rebuild_narrow_band(swapped, band=self.band)
+
+    def test_rebuild_rejects_wrong_list_count_for_one_grid(self):
+        """One grid, two lists, matching total rows: rejected before padding reads past the first list."""
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([self.grid.ijk]), voxel_sizes=self.vx, origins=0.0)
+        n = self.grid.num_voxels
+        two_lists = fvdb.JaggedTensor(
+            [torch.ones(n // 2, device=self.device), -torch.ones(n - n // 2, device=self.device)]
+        )
+        for pad in (True, False):
+            with self.subTest(pad=pad):
+                with self.assertRaises(ValueError):
+                    gb.rebuild_narrow_band(two_lists, band=self.band, pad=pad)
+
+    def test_rebuild_accepts_zero_grid_batch(self):
+        gb = fvdb.GridBatch.from_zero_grids(device=self.device)
+        field = gb.jagged_like(torch.empty(0, device=self.device))
+        for pad in (True, False):
+            with self.subTest(pad=pad):
+                out_grid, phi = gb.rebuild_narrow_band(field, band=self.band, pad=pad)
+                self.assertEqual(out_grid.grid_count, 0)
+                self.assertEqual(phi.jdata.numel(), 0)
+
+    def test_rebuild_rejects_field_on_another_device(self):
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([self.grid.ijk]), voxel_sizes=self.vx, origins=0.0)
+        field = fvdb.JaggedTensor([torch.ones(self.grid.num_voxels)])  # CPU field, CUDA grid
+        with self.assertRaisesRegex(RuntimeError, "same device"):
+            gb.rebuild_narrow_band(field, band=self.band)
+
+    def test_options_after_band_are_keyword_only(self):
+        """Calls written for the removed smooth/smoothing positions must fail, not rebind to order."""
+        field = self.analytic.clamp(-self.bw, self.bw)
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([self.grid.ijk]), voxel_sizes=self.vx, origins=0.0)
+        for grid, values in ((self.grid, field), (gb, fvdb.JaggedTensor(field))):
+            with self.subTest(batch=isinstance(grid, fvdb.GridBatch)):
+                with self.assertRaises(TypeError):
+                    grid.reinitialize_sdf(values, 3, 2)  # type: ignore[misc]
+                with self.assertRaises(TypeError):
+                    grid.rebuild_narrow_band(values, 3, 2)  # type: ignore[misc]
 
     def test_sdf_rejects_nonfinite_values(self):
         """NaN must not be treated as new padding; neither solver accepts NaN or infinity."""
