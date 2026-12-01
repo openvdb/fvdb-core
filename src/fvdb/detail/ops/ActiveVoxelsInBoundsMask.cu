@@ -1,12 +1,15 @@
 // Copyright Contributors to the OpenVDB Project
 // SPDX-License-Identifier: Apache-2.0
 //
+#include "dispatch/detail/core_types.h"
+#include "dispatch/torch/types.h"
+
 #include <fvdb/GridBatchData.h>
+#include <fvdb/detail/dispatch/ForEachActiveVoxel.cuh>
 #include <fvdb/detail/ops/ActiveVoxelsInBoundsMask.h>
 #include <fvdb/detail/utils/AccessorHelpers.cuh>
 #include <fvdb/detail/utils/ForEachCPU.h>
 #include <fvdb/detail/utils/Utils.h>
-#include <fvdb/detail/utils/cuda/ForEachCUDA.cuh>
 
 #include <c10/cuda/CUDAException.h>
 #include <torch/types.h>
@@ -15,8 +18,8 @@ namespace fvdb {
 namespace detail {
 namespace ops {
 
-/// @brief Per-voxel callback to compute a mask of the active grid voxels in a bounding box for a
-/// batch of grids
+/// @brief Per-voxel (leaf scan) callback to compute a mask of the active grid voxels in a bounding
+/// box for a batch of grids
 template <template <typename T, int32_t D> typename TorchAccessor>
 __hostdev__ inline void
 activeGridVoxelInBoundsMaskCallback(int32_t batchIdx,
@@ -52,21 +55,32 @@ void
 GetActiveVoxelsInBoundsMask(const GridBatchData &gridBatch,
                             torch::Tensor &batchBboxes,
                             torch::Tensor &outGridBoundsMask) {
-    auto outMaskAcc = tensorAccessor<DeviceTag, bool, 1>(outGridBoundsMask);
-    auto bboxAcc    = tensorAccessor<DeviceTag, int32_t, 3>(batchBboxes);
-
     if constexpr (DeviceTag == torch::kCUDA) {
-        auto cb = [=] __device__(int32_t batchIdx,
-                                 int32_t leafIdx,
-                                 int32_t voxelIdx,
-                                 int32_t,
-                                 GridBatchData::Accessor gridAccessor) {
-            activeGridVoxelInBoundsMaskCallback<TorchRAcc64>(
-                batchIdx, leafIdx, voxelIdx, gridAccessor, bboxAcc, outMaskAcc);
-        };
-        forEachVoxelCUDA<1024>(1, gridBatch, cb);
+        // One thread per active voxel through the batch's cached VoxelBlockManagers. The bboxes
+        // are (batchSize, 2, 3) int32 [min, max] rows; both tensors are contiguous.
+        const int32_t *bboxes = batchBboxes.data_ptr<int32_t>();
+        bool *outMask         = outGridBoundsMask.data_ptr<bool>();
+        using CudaTag         = ::dispatch::tag<torch::kCUDA>;
+        dispatch::forEachActiveVoxel(
+            CudaTag{},
+            gridBatch,
+            [=] __hostdev__(CudaTag,
+                            JIdxType batchIdx,
+                            nanovdb::Coord ijk,
+                            int64_t voxelIdx,
+                            GridBatchData::Accessor) {
+                const int32_t *b = bboxes + int64_t(batchIdx) * 6;
+                const nanovdb::CoordBBox maskBbox(nanovdb::Coord(b[0], b[1], b[2]),
+                                                  nanovdb::Coord(b[3], b[4], b[5]));
+                if (maskBbox.isInside(ijk)) {
+                    outMask[voxelIdx] = true;
+                }
+            },
+            dispatch::ActiveVoxelIteration::Vbm);
     } else {
-        auto cb = [=](int32_t batchIdx,
+        auto outMaskAcc = tensorAccessor<DeviceTag, bool, 1>(outGridBoundsMask);
+        auto bboxAcc    = tensorAccessor<DeviceTag, int32_t, 3>(batchBboxes);
+        auto cb         = [=](int32_t batchIdx,
                       int32_t leafIdx,
                       int32_t voxelIdx,
                       int32_t,
