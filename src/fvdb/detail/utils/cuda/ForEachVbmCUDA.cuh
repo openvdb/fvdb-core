@@ -95,13 +95,27 @@ forEachActiveVoxelVbmKernel(const detail::BatchVbm vbm,
 
 } // namespace _private
 
+/// Launch shape of launchBatchVbmKernel.
+struct VbmLaunchOptions {
+    /// Upper bound on the CUDA blocks launched; 0 means no cap. By default the launch covers every
+    /// VBM block of the batch in one grid-stride step (up to INT32_MAX CUDA blocks), which keeps
+    /// the most voxels in flight. A
+    /// callback with a large per-voxel memory footprint (e.g. hundreds of tree probes) can thrash
+    /// L1 at that concurrency; capping the blocks keeps fewer voxels in flight, and the kernel's
+    /// grid-stride loop still visits every voxel.
+    uint32_t maxCudaBlocks = 0;
+};
+
 /// @brief Launch kernel<<<n, kVbmForEachBlockDim>>>(vbm, layout, kernelArgs...) over the batch's
 /// VoxelBlockManagers on the current stream, building them on first use. A no-op for a batch
 /// without active voxels. The kernel is expected to iterate with _private::forEachBatchVbmVoxel.
+/// @param options  Launch shape: n = min(ceil(blockCount / kVbmBlocksPerCudaBlock), INT32_MAX,
+///                 options.maxCudaBlocks if nonzero).
 template <typename... KernelParams, typename... KernelArgs>
     requires(sizeof...(KernelArgs) == sizeof...(KernelParams)) &&
             (std::convertible_to<KernelArgs, KernelParams> && ...)
 void launchBatchVbmKernel(const fvdb::GridBatchData &batchHdl,
+                          VbmLaunchOptions options,
                           void (*kernel)(detail::BatchVbm, detail::BatchVbmLayout, KernelParams...),
                           KernelArgs &&...kernelArgs) {
     TORCH_CHECK(batchHdl.device().is_cuda(), "Grid batch must be on a CUDA device");
@@ -115,11 +129,24 @@ void launchBatchVbmKernel(const fvdb::GridBatchData &batchHdl,
     }
     const uint64_t cudaBlocks =
         (vbm.blockCount + _private::kVbmBlocksPerCudaBlock - 1) / _private::kVbmBlocksPerCudaBlock;
-    const auto numBlocks =
-        uint32_t(std::min<uint64_t>(cudaBlocks, std::numeric_limits<int32_t>::max()));
-    kernel<<<numBlocks, _private::kVbmForEachBlockDim, 0, stream>>>(
+    uint64_t numBlocks = std::min<uint64_t>(cudaBlocks, std::numeric_limits<int32_t>::max());
+    if (options.maxCudaBlocks > 0) {
+        numBlocks = std::min<uint64_t>(numBlocks, options.maxCudaBlocks);
+    }
+    kernel<<<uint32_t(numBlocks), _private::kVbmForEachBlockDim, 0, stream>>>(
         vbm, detail::BatchVbmLayout::of(batchHdl), std::forward<KernelArgs>(kernelArgs)...);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+/// @brief launchBatchVbmKernel with the default launch shape (no block cap).
+template <typename... KernelParams, typename... KernelArgs>
+    requires(sizeof...(KernelArgs) == sizeof...(KernelParams)) &&
+            (std::convertible_to<KernelArgs, KernelParams> && ...)
+void launchBatchVbmKernel(const fvdb::GridBatchData &batchHdl,
+                          void (*kernel)(detail::BatchVbm, detail::BatchVbmLayout, KernelParams...),
+                          KernelArgs &&...kernelArgs) {
+    launchBatchVbmKernel(
+        batchHdl, VbmLaunchOptions{}, kernel, std::forward<KernelArgs>(kernelArgs)...);
 }
 
 /// @brief Run func.perActiveVoxel(ijk, featureIdx, args...) for every active voxel of every

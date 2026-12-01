@@ -62,18 +62,29 @@ namespace {
 // heuristics in charge.
 constinit MaskedIGemmTestOverrides gTestOverrides;
 
-// How the probe-loop builders walk their row grid's active voxels (RTX PRO 6000, full topology
-// build, 66k-2.1M voxels). The neighbor map of kernels of up to 32 taps (buildNeighborMap) takes
-// the VoxelBlockManager: 1.0-1.6x faster than the leaf scan submanifold, even to 1.15x strided.
-// It also matches the leaf-staged builder that used to serve large submanifold grids, which this
-// replaced. Large kernels' batched probes (probeBatchScan) keep the leaf scan: the VBM wins
-// 1.2-1.7x at 10% leaf occupancy but loses 4-16% at 16-50% (k5, k7), not yet profiled.
+// How the probe-loop builders walk their row grid's active voxels: through the VoxelBlockManager
+// (RTX PRO 6000, full topology build, 66k-2.1M voxels: 1.0-1.6x faster than the leaf scan for the
+// neighbor map of kernels of at most kMaxTaps taps, buildNeighborMap, and on par with the
+// leaf-staged builder it replaced).
 dispatch::ActiveVoxelIteration
-probeIteration(bool largeKernel) {
+probeIteration() {
     using It = dispatch::ActiveVoxelIteration;
     if (gTestOverrides.vbmIteration)
         return *gTestOverrides.vbmIteration ? It::Vbm : It::LeafScan;
-    return largeKernel ? It::LeafScan : It::Vbm;
+    return It::Vbm;
+}
+
+// Launch shape of the large-kernel probe loop (probeBatchScan): one CUDA block per SM. Each row
+// walks the probe grid's tree for every one of its K > kMaxTaps taps, and with every VBM block of
+// the row grid in flight at once those walks evict each other from L1 (k7, 1M voxels at 48% leaf
+// occupancy: L1 hit rate 70% against the leaf scan's 95%, 35 stall cycles per instruction on
+// global loads, and 1.6x slower). One block per SM keeps the hit rate up and makes the VBM faster
+// than the leaf scan at every occupancy measured. The neighbor map of kernels of at most kMaxTaps
+// taps keeps the full launch: with 27 probes per row the cap measured 4-20% slower.
+::fvdb::VbmLaunchOptions
+largeKernelProbeLaunch(GridBatchData const &rowGrid) {
+    int const sms = at::cuda::getDeviceProperties(rowGrid.device().index())->multiProcessorCount;
+    return {uint32_t(std::max(sms, 1))};
 }
 
 // torch.use_deterministic_algorithms(True). Split kernels normally add float partials into one
@@ -1155,7 +1166,7 @@ buildNeighborMap(GridBatchData const &featureGrid,
             code[voxelIdx]  = int32_t(grayRank(mask));
             masks[voxelIdx] = int32_t(mask);
         },
-        probeIteration(false));
+        probeIteration());
 }
 
 // Reverse map: rev[i, k] = o where nbr[o, k] = i. The tap fixes the output coordinate,
@@ -1854,7 +1865,8 @@ probeBatchScan(GridBatchData const &rowGrid,
                 row[k] = treeAcc.isActive(probe) ? int32_t(base + treeAcc.getValue(probe) - 1) : -1;
             }
         },
-        probeIteration(true));
+        probeIteration(),
+        largeKernelProbeLaunch(rowGrid));
 }
 
 // Tap masks (rowWords[row, w].mask) and degrees of a probed batch, one warp per row: lane b reads
