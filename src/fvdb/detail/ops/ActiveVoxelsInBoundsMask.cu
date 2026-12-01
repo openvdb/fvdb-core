@@ -18,16 +18,15 @@ namespace fvdb {
 namespace detail {
 namespace ops {
 
-/// @brief Per-voxel (leaf scan) callback to compute a mask of the active grid voxels in a bounding
-/// box for a batch of grids
-template <template <typename T, int32_t D> typename TorchAccessor>
-__hostdev__ inline void
+/// @brief Per-voxel CPU leaf-scan callback to compute a mask of the active grid voxels in a
+/// bounding box for a batch of grids
+inline void
 activeGridVoxelInBoundsMaskCallback(int32_t batchIdx,
                                     int32_t leafIdx,
                                     int32_t voxelIdx,
                                     GridBatchData::Accessor gridAccessor,
-                                    TorchAccessor<int32_t, 3> bboxes,
-                                    TorchAccessor<bool, 1> outGridBoundsMask) {
+                                    TorchAcc<int32_t, 3> bboxes,
+                                    TorchAcc<bool, 1> outGridBoundsMask) {
     const nanovdb::CoordBBox maskBbox(
         nanovdb::Coord(bboxes[batchIdx][0][0], bboxes[batchIdx][0][1], bboxes[batchIdx][0][2]),
         nanovdb::Coord(bboxes[batchIdx][1][0], bboxes[batchIdx][1][1], bboxes[batchIdx][1][2]));
@@ -45,22 +44,28 @@ activeGridVoxelInBoundsMaskCallback(int32_t batchIdx,
     }
 }
 
-/// @brief Get a boolean mask of the active grid voxels for a batch of grids  (including disabled
-/// coordinates in mutable grids)
+/// @brief Get a boolean mask of the active grid voxels of a batch of grids that lie inside each
+/// grid's bounding box
 /// @param gridBatch The batch of grids
-/// @param batchBboxes The batch of bounding boxes
-/// @param outGridCoords Tensor which will contain the output grid coordinates
+/// @param batchBboxes (batchSize, 2, 3) int32 inclusive [min, max] bounding box per grid; a box
+/// with min > max on any axis selects no voxels
+/// @param outGridBoundsMask (totalVoxels,) bool mask, zero-initialized; set true for voxels inside
+/// their grid's bounding box
 template <torch::DeviceType DeviceTag>
 void
 GetActiveVoxelsInBoundsMask(const GridBatchData &gridBatch,
                             torch::Tensor &batchBboxes,
                             torch::Tensor &outGridBoundsMask) {
     if constexpr (DeviceTag == torch::kCUDA) {
-        // One thread per active voxel through the batch's cached VoxelBlockManagers. The bboxes
-        // are (batchSize, 2, 3) int32 [min, max] rows; both tensors are contiguous.
-        const int32_t *bboxes = batchBboxes.data_ptr<int32_t>();
-        bool *outMask         = outGridBoundsMask.data_ptr<bool>();
-        using CudaTag         = ::dispatch::tag<torch::kCUDA>;
+        // One thread per active voxel through the batch's cached VoxelBlockManagers, reading the
+        // bboxes as contiguous (batchSize, 2, 3) int32 [min, max] rows.
+        TORCH_INTERNAL_ASSERT(batchBboxes.sizes() ==
+                                  at::IntArrayRef({gridBatch.batchSize(), 2, 3}) &&
+                              batchBboxes.is_contiguous() && outGridBoundsMask.is_contiguous());
+        const int64_t bboxStride = batchBboxes.stride(0);
+        const int32_t *bboxes    = batchBboxes.data_ptr<int32_t>();
+        bool *outMask            = outGridBoundsMask.data_ptr<bool>();
+        using CudaTag            = ::dispatch::tag<torch::kCUDA>;
         dispatch::forEachActiveVoxel(
             CudaTag{},
             gridBatch,
@@ -69,7 +74,7 @@ GetActiveVoxelsInBoundsMask(const GridBatchData &gridBatch,
                             nanovdb::Coord ijk,
                             int64_t voxelIdx,
                             GridBatchData::Accessor) {
-                const int32_t *b = bboxes + int64_t(batchIdx) * 6;
+                const int32_t *b = bboxes + int64_t(batchIdx) * bboxStride;
                 const nanovdb::CoordBBox maskBbox(nanovdb::Coord(b[0], b[1], b[2]),
                                                   nanovdb::Coord(b[3], b[4], b[5]));
                 if (maskBbox.isInside(ijk)) {
@@ -85,7 +90,7 @@ GetActiveVoxelsInBoundsMask(const GridBatchData &gridBatch,
                       int32_t voxelIdx,
                       int32_t,
                       GridBatchData::Accessor gridAccessor) {
-            activeGridVoxelInBoundsMaskCallback<TorchAcc>(
+            activeGridVoxelInBoundsMaskCallback(
                 batchIdx, leafIdx, voxelIdx, gridAccessor, bboxAcc, outMaskAcc);
         };
         forEachVoxelCPU(1, gridBatch, cb);
@@ -98,6 +103,15 @@ ActiveVoxelsInBoundsMask(const GridBatchData &batchHdl,
                          const std::vector<nanovdb::Coord> &bboxMins,
                          const std::vector<nanovdb::Coord> &bboxMaxs) {
     batchHdl.checkNonEmptyGrid();
+    TORCH_CHECK_VALUE(bboxMins.size() == static_cast<size_t>(batchHdl.batchSize()) &&
+                          bboxMaxs.size() == bboxMins.size(),
+                      "Expected one bounding box min and max per grid (",
+                      batchHdl.batchSize(),
+                      "), but got ",
+                      bboxMins.size(),
+                      " mins and ",
+                      bboxMaxs.size(),
+                      " maxs");
 
     // output storage
     auto opts = torch::TensorOptions().dtype(torch::kBool).device(batchHdl.device());

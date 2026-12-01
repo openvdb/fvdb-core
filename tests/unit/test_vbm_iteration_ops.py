@@ -161,6 +161,14 @@ class TestVbmIterationOps(unittest.TestCase):
         _, cpu_mask = _fvdb_cpp.clip_grid_with_mask(cpu_grid.data, bmin, bmax)
         self.assertTrue(torch.equal(mask.jdata.cpu(), JaggedTensor(impl=cpu_mask).jdata), f"{name} vs CPU")
 
+    def test_clip_rejects_wrong_bbox_count(self):
+        grid = _build(_batches()["mixed_sizes"], "cuda")
+        for count in (grid.grid_count - 1, grid.grid_count + 1):
+            with self.assertRaises(ValueError):
+                _fvdb_cpp.clip_grid_with_mask(grid.data, [[0, 0, 0]] * count, [[1, 1, 1]] * count)
+        with self.assertRaises(ValueError):
+            _fvdb_cpp.clip_grid_with_mask(grid.data, [[0, 0, 0]] * grid.grid_count, [[1, 1, 1]])
+
     def test_clip_in_bounds_mask_sliced_view(self):
         coords = _batches()["larger_batch"]
         view = _build(coords, "cuda")[3:11]
