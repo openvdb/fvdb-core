@@ -15,21 +15,20 @@
 #include <fvdb/detail/utils/cuda/ForEachPrivateUse1.cuh>
 #include <fvdb/detail/utils/cuda/GridDim.h>
 #include <fvdb/detail/utils/cuda/StreamOrdering.h>
-#include <fvdb/detail/utils/nanovdb/DeviceGridHandleUtils.cuh>
-#include <fvdb/detail/utils/nanovdb/PadGrid.cuh>
+#include <fvdb/detail/utils/nanovdb/BatchedTopologyBuilder.cuh>
+#include <fvdb/detail/utils/nanovdb/ErodeKeepMask.cuh>
 
 #include <nanovdb/HostBuffer.h>
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/tools/CreateNanoGrid.h>
-#include <nanovdb/tools/cuda/PruneGrid.cuh>
-#include <nanovdb/util/cuda/DeviceGridTraits.cuh>
-#include <nanovdb/util/cuda/Util.h>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAMathCompat.h>
 
-#include <optional>
+#include <algorithm>
+#include <limits>
+#include <vector>
 
 namespace fvdb {
 namespace detail {
@@ -234,76 +233,22 @@ buildPaddedGridFromGridCPU(const GridBatchData &baseBatchHdl, int BMIN, int BMAX
                                                 : nanovdb::mergeGrids(batchHandles));
 }
 
-// One unit padding pass (Minkowski sum by {0,1}^3 if positive, else {-1,0}^3), building the
-// padded topology directly from the source leaf masks via TopologyBuilder (no coordinate list).
-// The result is allocated from `proto`'s resource on `stream`, which must be `proto`'s retained
-// stream.
-static GridStorage::DeviceHandle
-padOncePass(nanovdb::OnIndexGrid *grid,
-            bool positive,
-            const DeviceGridBuffer &proto,
-            cudaStream_t stream) {
-    fvdb::detail::morphology::PadGrid<nanovdb::ValueOnIndex, BuilderResource> op(
-        grid, positive, stream);
-    auto handle = op.getHandle(proto);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return handle;
-}
-
-// One unit erosion pass (exclude-border padding). Computes a per-leaf "keep" mask sidecar
-// (voxel survives iff its whole octant neighborhood is active) then prunes the source grid to
-// it via PruneGrid. The keep mask is a subset of the source, so the result is exact. Returns
-// nullopt when the erosion removes every voxel; the caller substitutes an empty grid.
-static std::optional<GridStorage::DeviceHandle>
-erodeOncePass(nanovdb::OnIndexGrid *grid,
-              uint32_t leafCount,
-              bool positive,
-              const torch::Device &device,
-              const DeviceGridBuffer &proto,
-              cudaStream_t stream) {
-    // Allocate the per-leaf keep-mask sidecar as a torch CUDA tensor so its emptiness can be
-    // tested reliably with a torch reduction below (a raw device buffer viewed via from_blob does
-    // not reduce correctly).
-    // Use a uint64 tensor (not uint8) so its data pointer is guaranteed 8-byte aligned for
-    // Mask<3> -- which is 8 uint64_t words -- since the kernels dereference it as Mask<3>*.
-    // (A uint8 tensor's data_ptr alignment isn't guaranteed by the tensor API, even though
-    // torch's allocators over-align in practice.)
-    const int64_t maskWords =
-        static_cast<int64_t>(sizeof(nanovdb::Mask<3>) / sizeof(uint64_t)) * leafCount;
-    torch::Tensor keepTensor =
-        torch::empty({maskWords}, torch::TensorOptions().dtype(torch::kUInt64).device(device));
-    auto *keepMasks = reinterpret_cast<nanovdb::Mask<3> *>(keepTensor.data_ptr());
-    if (positive) {
-        nanovdb::util::cuda::lambdaKernel<<<(leafCount + 127) / 128, 128, 0, stream>>>(
-            leafCount,
-            fvdb::detail::morphology::ErodeKeepMaskFunctor<nanovdb::ValueOnIndex, true>(),
-            grid,
-            keepMasks);
-    } else {
-        nanovdb::util::cuda::lambdaKernel<<<(leafCount + 127) / 128, 128, 0, stream>>>(
-            leafCount,
-            fvdb::detail::morphology::ErodeKeepMaskFunctor<nanovdb::ValueOnIndex, false>(),
-            grid,
-            keepMasks);
+// One unit erosion pass (exclude-border padding), keep masks for every leaf of `grids`: a voxel
+// survives iff its whole octant neighborhood is active. The keep masks are a subset of the source,
+// so pruning the source to them is exact.
+template <bool Positive>
+__global__ void
+erodeKeepMasks(const nanovdb::OnIndexGrid *const *grids,
+               const int64_t *leafStart, // [numGrids + 1]
+               int32_t numGrids,
+               int64_t numLeaves,
+               batched::LeafMaskT *keepMasks) {
+    for (int64_t leaf = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; leaf < numLeaves;
+         leaf += int64_t(gridDim.x) * blockDim.x) {
+        const int32_t g = batched::gridOfLeaf(leafStart, numGrids, leaf);
+        fvdb::detail::morphology::ErodeKeepMaskFunctor<nanovdb::ValueOnIndex, Positive>()(
+            leaf - leafStart[g], grids[g], keepMasks + leafStart[g]);
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    // PruneGrid (via TopologyBuilder) dereferences a null d_upperOffsets when the result has no
-    // nodes, so it cannot build an empty grid. Detect an all-empty keep mask (erosion removed
-    // everything) and report it so the caller emits an explicit empty grid instead -- same guard
-    // as BuildPrunedGrid.cu.
-    // Reduce via (!= 0).any(): any() alone (an `or` reduction) is not implemented for uint64 on
-    // CUDA, but the `!=` yields a bool tensor whose reduction is.
-    if (!(keepTensor != 0).any().item<bool>()) {
-        return std::nullopt;
-    }
-
-    nanovdb::tools::cuda::PruneGrid<nanovdb::ValueOnIndex, BuilderResource> pruneOp(
-        grid, keepMasks, stream);
-    pruneOp.setVerbose(0);
-    auto handle = pruneOp.getHandle(proto);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return handle;
 }
 
 template <>
@@ -314,10 +259,8 @@ dispatchBuildPaddedGrid<torch::kCUDA>(const GridBatchData &baseBatchHdl,
                                       bool excludeBorder) {
     const torch::Device device = baseBatchHdl.device();
     c10::cuda::CUDAGuard deviceGuard(device);
-    // The grids are built and their storage retained on the device's current torch stream; the
-    // prototype carries that stream and the device into every allocation the builders make.
-    const cudaStream_t stream    = storageStream(device);
-    const DeviceGridBuffer proto = GridStorage::deviceProto(device, stream);
+    // The grids are built and their storage retained on the device's current torch stream.
+    const cudaStream_t stream = storageStream(device);
 
     // Pad by [bmin, bmax]^3 = (bmax positive unit passes) followed by (-bmin negative unit
     // passes). Minkowski sums / erosions by boxes compose, so the order is immaterial.
@@ -330,68 +273,77 @@ dispatchBuildPaddedGrid<torch::kCUDA>(const GridBatchData &baseBatchHdl,
     // selected grids: a byte copy with header fix-up, no radix sort and no joffsets().cpu() sync.
     // (contiguousGridStorage copies by logical grid, so a sliced / non-contiguous batch, whose
     // storage holds MORE grids than batchSize(), comes out right too.) This is rare and degenerate
-    // -- only build_padded_grid(0, 0) reaches it; dual_grid, being (0, 1), never does. The tail
-    // then applies the transform fix-up (dual swap or verbatim copy, per `dualTransform`).
+    // -- only build_padded_grid(0, 0) reaches it; dual_grid, being (0, 1), never does.
+    // Whichever path below builds the storage, the caller (buildPaddedGrid) then applies the
+    // transform fix-up (dual swap or verbatim copy, per `dualTransform`) to it.
     if (totalPasses == 0) {
         return ops::contiguousGridStorage(baseBatchHdl);
     }
 
-    // Build one grid per batch item, then lay them end to end in one storage.
-    GridStorageParts parts(device, stream, baseBatchHdl.batchSize());
-    for (int64_t i = 0; i < baseBatchHdl.batchSize(); ++i) {
-        if (baseBatchHdl.numVoxelsAt(i) == 0) {
-            parts.addEmpty();
-            continue;
-        }
-
-        // View-aware byte-offset accessor: the i-th *logical* grid (correct for sliced/
-        // non-contiguous batches; the storage's own deviceGridAt indexes physically).
-        nanovdb::OnIndexGrid *grid = baseBatchHdl.deviceGridPtrAt(i);
-
-        // The passes chain on the device handle; only the final one is wrapped as storage.
-        // `handle` is empty (default-constructed) until the first pass produces a grid.
-        GridStorage::DeviceHandle handle;
-        bool haveHandle    = false;
-        bool erodedToEmpty = false;
-        for (int p = 0; p < totalPasses; ++p) {
-            const bool positive = (p < numPositive);
-            if (!excludeBorder) {
-                handle = padOncePass(grid, positive, proto, stream);
-            } else {
-                const uint32_t leafCount =
-                    haveHandle
-                        ? nanovdb::util::cuda::DeviceGridTraits<nanovdb::ValueOnIndex>::getTreeData(
-                              grid)
-                              .mNodeCount[0]
-                        : baseBatchHdl.numLeavesAt(i);
-                if (leafCount == 0) {
-                    // No leaves to erode -- (defensively) a leaf-free tile grid, or a prior pass
-                    // left a grid without leaves. Without a handle yet, the item is empty.
-                    if (!haveHandle) {
-                        erodedToEmpty = true;
-                    }
-                    break;
-                }
-                auto eroded = erodeOncePass(grid, leafCount, positive, device, proto, stream);
-                if (!eroded) {
-                    // Erosion removed every voxel; further passes cannot bring anything back.
-                    erodedToEmpty = true;
-                    break;
-                }
-                handle = std::move(*eroded);
-            }
-            haveHandle = true;
-            grid       = handle.deviceGrid<nanovdb::ValueOnIndex>();
-        }
-
-        if (erodedToEmpty) {
-            parts.addEmpty();
-        } else {
-            parts.add(GridStorage(std::move(handle), device));
-        }
+    // Padding without erosion (dual_grid, build_padded_grid(bmin, bmax)) is a Minkowski sum with
+    // the box [bmin, bmax]^3, so the whole batch is built in chained batched BoxDilate passes
+    // (issue #775): `bmax` passes with the positive octant {0,1}^3, then `-bmin` passes with the
+    // negative octant {-1,0}^3. A pass runs in as few TopologyBuilder runs as
+    // FVDB_TOPOLOGY_MAX_TILES allows, and the last pass's runs end up in one storage; empty members
+    // become valid empty grids inline. Sliced / non-contiguous batches are handled by the
+    // view-aware source pointers.
+    if (!excludeBorder) {
+        std::vector<batched::TopologyPassSpec> passes;
+        passes.reserve(totalPasses);
+        passes.insert(passes.end(),
+                      numPositive,
+                      batched::TopologyPassSpec::boxDilate(nanovdb::Coord(0), nanovdb::Coord(1)));
+        passes.insert(passes.end(),
+                      numNegative,
+                      batched::TopologyPassSpec::boxDilate(nanovdb::Coord(-1), nanovdb::Coord(0)));
+        return batched::batchedTopologyStorage(baseBatchHdl, passes, stream);
     }
 
-    return parts.merge();
+    // Erosion (exclude_border): each unit pass computes the keep masks of the whole batch in one
+    // launch, then prunes every grid to them in one batched Prune pass (issue #775, item 7). The
+    // passes chain on the previous pass's output; a grid the erosion empties becomes a valid empty
+    // grid inline and stays empty. Once every grid is empty, the remaining passes cannot change
+    // anything, so the loop stops (the leaf counts are on the host, so the check costs no sync).
+    batched::BatchedTopologyResult result;
+    const auto allEmpty = [&result] {
+        const auto &counts = result.leafCounts;
+        return std::all_of(counts.begin(), counts.end(), [](int64_t n) { return n == 0; });
+    };
+    for (int p = 0; p < totalPasses; ++p) {
+        if (p > 0 && allEmpty()) {
+            break;
+        }
+        const batched::BatchedTopologySource source =
+            p == 0 ? batched::sourceFromGridBatch(baseBatchHdl)
+                   : batched::sourceFromResult(result, device);
+        const batched::SourceLeafTables tables = batched::sourceLeafTables(source, stream);
+        // Scratch for this pass, stream-ordered on the pass's stream. When the source has leaves,
+        // every word is written below; otherwise the one-mask placeholder is never read.
+        BuilderBuffer<batched::LeafMaskT> keepMasks(
+            stream, std::max<int64_t>(tables.numLeaves(), 1), nanovdb::cuda::noInit);
+        if (tables.numLeaves() > 0) {
+            const unsigned blocks = batched::itemBlocks(tables.numLeaves());
+            if (p < numPositive) {
+                erodeKeepMasks<true>
+                    <<<blocks, batched::kThreads, 0, stream>>>(tables.gridPtrs(),
+                                                               tables.leafStartPtr(),
+                                                               tables.numGrids(),
+                                                               tables.numLeaves(),
+                                                               keepMasks.data());
+            } else {
+                erodeKeepMasks<false>
+                    <<<blocks, batched::kThreads, 0, stream>>>(tables.gridPtrs(),
+                                                               tables.leafStartPtr(),
+                                                               tables.numGrids(),
+                                                               tables.numLeaves(),
+                                                               keepMasks.data());
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        result = batched::runBatchedTopologyPass(
+            source, batched::TopologyPassSpec::prune(keepMasks.data(), tables.numLeaves()), stream);
+    }
+    return batched::storageFromResult(std::move(result), device, stream);
 }
 
 template <>
@@ -401,12 +353,9 @@ dispatchBuildPaddedGrid<torch::kPrivateUse1>(const GridBatchData &baseBatchHdl,
                                              int bmax,
                                              bool excludeBorder) {
     // Multi-GPU / PrivateUse1 keeps the coordinate-list path (TopologyBuilder-based morphology
-    // is single-device). The exclude-border variant was never supported here (its old code path
-    // called a CUDA-only helper that asserts is_cuda), so reject it explicitly rather than
-    // crash obscurely.
-    TORCH_CHECK(!excludeBorder,
-                "dual_grid/build_padded_grid with exclude_border=True is not supported on "
-                "PrivateUse1 (multi-GPU) devices");
+    // is single-device). buildPaddedGrid rejects exclude_border, and boxes whose volume overflows
+    // paddedIJKForGrid's int32 count, on PrivateUse1 before dispatch.
+    TORCH_INTERNAL_ASSERT(!excludeBorder);
     nanovdb::CoordBBox bbox = nanovdb::CoordBBox::createCube(bmin, bmax);
     JaggedTensor coords     = paddedIJKForGrid<torch::kPrivateUse1>(baseBatchHdl, bbox);
     return ops::_createNanoGridFromIJK(coords);
@@ -437,6 +386,41 @@ buildPaddedGrid(
                       bmin,
                       ", bmax=",
                       bmax);
+    // Keeps -bmin and bmax - bmin (the pass count) within int, and keeps the CPU paths'
+    // `for (int d = bmin; d <= bmax; ++d)` loops from overflowing. It does not bound the work: a
+    // pad by k runs k unit passes and grows each voxel's neighborhood as k^3.
+    TORCH_CHECK_VALUE(
+        bmax < std::numeric_limits<int>::max() &&
+            int64_t(bmax) - int64_t(bmin) <= int64_t(std::numeric_limits<int>::max()),
+        "buildPaddedGrid requires bmax < INT_MAX and bmax - bmin <= INT_MAX, got bmin=",
+        bmin,
+        ", bmax=",
+        bmax);
+    // The exclude-border variant was never supported on PrivateUse1 (its old code path called a
+    // CUDA-only helper that asserts is_cuda), so reject it explicitly, for any batch size, rather
+    // than crash obscurely.
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        !(excludeBorder && baseBatchHdl.device().is_privateuseone()),
+        "dual_grid/build_padded_grid with exclude_border=True is not supported on "
+        "PrivateUse1 (multi-GPU) devices");
+    // PrivateUse1's coordinate-list path (paddedIJKForGrid) sizes its per-voxel output with an
+    // int32 box volume.
+    if (baseBatchHdl.device().is_privateuseone()) {
+        const int64_t side = int64_t(bmax) - int64_t(bmin) + 1;
+        // side <= 2048 first, so side^3 cannot overflow int64 (side can reach 2^31 here).
+        TORCH_CHECK_VALUE(side <= 2048 &&
+                              side * side * side <= int64_t(std::numeric_limits<int32_t>::max()),
+                          "build_padded_grid on PrivateUse1 requires (bmax - bmin + 1)^3 <= "
+                          "INT32_MAX, got bmin=",
+                          bmin,
+                          ", bmax=",
+                          bmax);
+    }
+    // An empty batch pads to an empty batch on every device (matching clip / clone); the CUDA
+    // batched path would otherwise reject a zero-grid source.
+    if (baseBatchHdl.batchSize() == 0) {
+        return makeEmptyGridBatchData(baseBatchHdl.device());
+    }
     std::vector<nanovdb::Vec3d> voxS, voxO;
     baseBatchHdl.gridVoxelSizesAndOrigins(voxS, voxO);
     GridStorage built = FVDB_DISPATCH_KERNEL(baseBatchHdl.device(), [&]() {

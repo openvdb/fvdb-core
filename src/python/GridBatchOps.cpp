@@ -55,6 +55,7 @@
 #include <fvdb/detail/ops/IntegrateOccupancyFromPoints.h>
 #include <fvdb/detail/ops/IntegrateTSDF.h>
 #include <fvdb/detail/ops/IntegrateTSDFFromPoints.h>
+#include <fvdb/detail/ops/LaplacianSmooth.h>
 #include <fvdb/detail/ops/MarchingCubes.h>
 #include <fvdb/detail/ops/ReinitializeSdf.h>
 
@@ -485,9 +486,15 @@ bind_grid_batch_ops(py::module &m) {
           py::arg("field"),
           py::arg("band"),
           py::arg("redistance_iters"),
-          py::arg("order"),
-          py::arg("smooth"),
-          py::arg("smoothing"));
+          py::arg("order"));
+
+    m.def("laplacian_smooth",
+          &ops::laplacianSmooth,
+          py::arg("grid"),
+          py::arg("field"),
+          py::arg("iterations"),
+          py::arg("smoothing_mode"),
+          py::arg("boundary_values"));
 
     m.def("integrate_tsdf",
           &ops::integrateTSDF,
@@ -787,10 +794,9 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "dual_grid",
         [](const GBI &grid, bool excludeBorder) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
-            // The dual grid lives on the corner lattice: swap primal/dual transforms.
+            // The dual grid lives on the corner lattice: swap primal/dual transforms. Unlike the
+            // sibling topology bindings, there is deliberately no empty-batch early return here:
+            // buildPaddedGrid validates its arguments first, then returns an empty batch itself.
             return ops::buildPaddedGrid(grid, 0, 1, excludeBorder, /*dualTransform=*/true);
         },
         py::arg("grid"),
@@ -799,10 +805,8 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "build_padded_grid",
         [](const GBI &grid, int bmin, int bmax, bool excludeBorder) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
-            // A plain padded grid stays on the source lattice: keep the source transforms.
+            // A plain padded grid stays on the source lattice: keep the source transforms. As
+            // for dual_grid, buildPaddedGrid validates the box before handling an empty batch.
             return ops::buildPaddedGrid(grid, bmin, bmax, excludeBorder, /*dualTransform=*/false);
         },
         py::arg("grid"),
@@ -859,23 +863,13 @@ bind_grid_batch_ops(py::module &m) {
 
     m.def(
         "merge_grids",
-        [](const GBI &grid1, const GBI &grid2) {
-            if (grid1.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid1.device());
-            }
-            return ops::mergeGrids(grid1, grid2);
-        },
+        [](const GBI &grid1, const GBI &grid2) { return ops::mergeGrids(grid1, grid2); },
         py::arg("grid1"),
         py::arg("grid2"));
 
     m.def(
         "prune_grid",
-        [](const GBI &grid, const JT &mask) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
-            return ops::pruneGrid(grid, mask);
-        },
+        [](const GBI &grid, const JT &mask) { return ops::pruneGrid(grid, mask); },
         py::arg("grid"),
         py::arg("mask"));
 

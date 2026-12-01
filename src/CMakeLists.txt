@@ -84,6 +84,7 @@ set(FVDB_CU_FILES
     fvdb/detail/ops/SerializeGrid.cu
     fvdb/detail/ops/CoarseIjkForFineGrid.cu
     fvdb/detail/ops/convolution/GatherScatterDefault.cu
+    fvdb/detail/ops/convolution/MaskedIGemm.cu
     fvdb/detail/ops/convolution/PredGatherIGemm.cu
     fvdb/detail/ops/CoordsInGrid.cu
     fvdb/detail/ops/CubesInGrid.cu
@@ -154,6 +155,7 @@ set(FVDB_CU_FILES
     fvdb/detail/ops/VoxelToWorld.cu
     fvdb/detail/ops/Refine.cu
     fvdb/detail/ops/ReinitializeSdf.cu
+    fvdb/detail/ops/LaplacianSmooth.cu
     fvdb/detail/ops/VolumeRender.cu
     fvdb/detail/ops/NeighborIndexes.cu
     fvdb/detail/ops/VoxelsAlongRays.cu
