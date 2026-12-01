@@ -1851,8 +1851,11 @@ INSTANTIATE_TEST_SUITE_P(KernelSizes, GatherScatterDefaultKernelSizeTest,
 //
 // On CUDA the topology build can walk the output grid's active voxels through
 // the VoxelBlockManager or through the leaf scan. Both must give the same
-// relation as the CPU build. Pair order within a tap comes from atomics and is
-// not deterministic, so topologies are compared as sorted pairs per tap.
+// relation as the CPU build. Pair order within a tap comes from atomics on the
+// leaf scan, CPU and over-budget paths, so topologies are compared as sorted
+// pairs per tap.
+// The VBM builder places pairs without atomics: within each tap they follow the
+// output voxel order, identically on every run.
 
 namespace {
 
@@ -1860,6 +1863,9 @@ namespace {
 struct GatherScatterOverrideGuard {
     explicit GatherScatterOverrideGuard(bool vbm) {
         ops::setGatherScatterDefaultTestOverrides({.vbmIteration = vbm});
+    }
+    explicit GatherScatterOverrideGuard(ops::GatherScatterDefaultTestOverrides const &overrides) {
+        ops::setGatherScatterDefaultTestOverrides(overrides);
     }
     ~GatherScatterOverrideGuard() { ops::setGatherScatterDefaultTestOverrides({}); }
 };
@@ -1888,8 +1894,9 @@ expectSameTopology(ops::GatherScatterDefaultTopology const &a,
         << what << ": pairs differ";
 }
 
-// A batch of three grids with very different leaf occupancy: a sparse random cloud spread over
-// many leaves, a single voxel (one partial VBM block), and a dense 12^3 block.
+// A batch of grids with very different leaf occupancy: a sparse random cloud spread over many
+// leaves, an empty grid (no VBM blocks of its own), a single voxel (one partial VBM block), and a
+// dense 12^3 block.
 std::vector<torch::Tensor>
 mixedOccupancyIjk() {
     torch::manual_seed(1234);
@@ -1903,7 +1910,8 @@ mixedOccupancyIjk() {
                               -1)
                      .reshape({-1, 3}) +
                  20;
-    return {sparse, single, dense.to(torch::kInt32)};
+    auto empty = torch::empty({0, 3}, torch::dtype(torch::kInt32));
+    return {sparse, empty, single, dense.to(torch::kInt32)};
 }
 
 c10::intrusive_ptr<GridBatchData>
@@ -1943,6 +1951,8 @@ TEST(GatherScatterDefaultTopology, VbmIterationMatchesLeafScanAndCpu) {
         {nanovdb::Coord(2), nanovdb::Coord(2), false},
         {nanovdb::Coord(2), nanovdb::Coord(2), true},
         {nanovdb::Coord(4, 3, 2), nanovdb::Coord(3, 2, 4), false},
+        {nanovdb::Coord(7), nanovdb::Coord(1), false},
+        {nanovdb::Coord(7), nanovdb::Coord(1), true},
     };
 
     for (auto const &c: cases) {
@@ -1980,6 +1990,27 @@ TEST(GatherScatterDefaultTopology, VbmIterationMatchesLeafScanAndCpu) {
 
         expectSameTopology(vbmTopo, scanTopo, what + " VBM vs leaf scan");
         expectSameTopology(vbmTopo, cpuTopo, what + " VBM vs CPU");
+
+        // Over the count-table budget, the build falls back to per-tap atomics on the VBM.
+        auto const fallbackTopo = [&] {
+            GatherScatterOverrideGuard guard({.vbmIteration = true, .vbmCountTableBudgetBytes = 0});
+            return build(*base.second, *gpuOut);
+        }();
+        expectSameTopology(fallbackTopo, cpuTopo, what + " VBM over budget vs CPU");
+
+        // The VBM builder's order: output voxel order within each tap, the same on every run.
+        auto const again = buildGpu(true);
+        EXPECT_TRUE(torch::equal(vbmTopo.gatherIndices, again.gatherIndices)) << what;
+        EXPECT_TRUE(torch::equal(vbmTopo.scatterIndices, again.scatterIndices)) << what;
+        auto const scatter = vbmTopo.scatterIndices.cpu();
+        auto const off     = vbmTopo.offsets.accessor<int64_t, 1>();
+        for (int64_t k = 0; k < vbmTopo.kernelVolume; ++k) {
+            auto const tap = scatter.slice(0, off[k], off[k + 1]);
+            if (tap.size(0) > 1) {
+                EXPECT_TRUE((tap.slice(0, 1) > tap.slice(0, 0, -1)).all().item<bool>())
+                    << what << ": tap " << k << " is not in output voxel order";
+            }
+        }
 
         // The fine grid is the output of a transposed conv and the feature grid otherwise.
         auto const &fine   = c.transposed ? *gpuOut : *base.second;
