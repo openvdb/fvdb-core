@@ -725,6 +725,55 @@ class ReinitializeSdfTests(unittest.TestCase):
             phi_single = single.reinitialize_sdf(a, band=self.band, order=3)
             self.assertTrue(torch.allclose(phi[i].jdata, phi_single, atol=1e-5))
 
+    def test_batch_mixed_voxel_sizes_and_empty_members_match_single(self):
+        """The whole batch advances in one launch per RK stage, each voxel reading its own grid's
+        voxel size on the device. Members with different voxel sizes, and empty members anywhere in
+        the batch, must match single-grid calls bitwise."""
+        sizes = [0.1, 0.05, 0.1, 0.2, 0.1]
+        halves = [None, 12, 9, None, 7]  # None: an empty member
+        ijks = []
+        for half in halves:
+            if half is None:
+                ijks.append(torch.empty((0, 3), device=self.device, dtype=torch.int32))
+            else:
+                rng = torch.arange(-half, half + 1, device=self.device, dtype=torch.int32)
+                ii, jj, kk = torch.meshgrid(rng, rng, rng, indexing="ij")
+                ijks.append(torch.stack([ii, jj, kk], dim=-1).reshape(-1, 3))
+        gb = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor(ijks), voxel_sizes=[[s, s, s] for s in sizes], origins=0.0)
+
+        def member_field(ijk: torch.Tensor, vx: float, half: int) -> torch.Tensor:
+            radius = 0.6 * half * vx
+            return ((ijk.float() * vx).norm(dim=1) - radius).mul(1.7).clamp(-self.band * vx, self.band * vx)
+
+        fields = []
+        for b, half in enumerate(halves):
+            ijk_b = gb.ijk.jdata[gb.ijk.joffsets[b] : gb.ijk.joffsets[b + 1]]
+            fields.append(member_field(ijk_b, sizes[b], half) if half is not None else ijk_b.new_zeros(0).float())
+        for order in (1, 3):
+            phi = gb.reinitialize_sdf(fvdb.JaggedTensor(fields), band=self.band, order=order)
+            for b, half in enumerate(halves):
+                phi_b = phi.jdata[phi.joffsets[b] : phi.joffsets[b + 1]]
+                if half is None:
+                    self.assertEqual(phi_b.numel(), 0)
+                    continue
+                single = fvdb.Grid.from_ijk(ijks[b], voxel_size=sizes[b], origin=0.0)
+                phi_single = single.reinitialize_sdf(
+                    member_field(single.ijk, sizes[b], half), band=self.band, order=order
+                )
+                self.assertTrue(torch.equal(phi_b, phi_single), f"member {b}, order {order}")
+
+    def test_batch_anisotropic_later_member_rejected(self):
+        """Every member is checked for isotropic voxels before any work is queued."""
+        ijk = self.grid.ijk
+        gb = fvdb.GridBatch.from_ijk(
+            fvdb.JaggedTensor([ijk, ijk]),
+            voxel_sizes=[[self.vx] * 3, [self.vx, self.vx, 2 * self.vx]],
+            origins=0.0,
+        )
+        field = self.analytic.clamp(-self.bw, self.bw)
+        with self.assertRaisesRegex(ValueError, "isotropic.*grid 1"):
+            gb.reinitialize_sdf(fvdb.JaggedTensor([field, field]), band=self.band)
+
     def _cube_points(self, vx: float, half: int) -> torch.Tensor:
         rng = torch.arange(-half, half + 1, device=self.device, dtype=torch.float32)
         ii, jj, kk = torch.meshgrid(rng, rng, rng, indexing="ij")

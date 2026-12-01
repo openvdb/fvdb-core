@@ -15,6 +15,8 @@
 
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #if !defined(__CUDACC__) && !defined(__restrict__)
@@ -261,6 +263,14 @@ struct GridBatchData : public torch::CustomClassHolder {
         dualTransform(int64_t bi) const {
             bi = negativeToPositiveIndexWithRangecheck(bi);
             return mMetadata[bi].mDualTransform;
+        }
+
+        /// World-space voxel size of grid `bi`, for -batchSize() <= bi < batchSize() (checked by
+        /// assert only, like the other per-grid accessors).
+        __hostdev__ const nanovdb::Vec3d &
+        voxelSize(int64_t bi) const {
+            bi = negativeToPositiveIndexWithRangecheck(bi);
+            return mMetadata[bi].mVoxelSize;
         }
 
         __hostdev__ fvdb::JIdxType
