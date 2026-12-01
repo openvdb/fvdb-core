@@ -54,7 +54,7 @@ enum class ConvDirection { Forward, Transposed };
 /// they do not apply geometry or swap the arrays again.
 ///
 /// @note Voxel indices and per-offset pair counts are stored as int32 for
-/// memory efficiency and fast GPU atomics.  Each grid in the batch must have
+/// memory efficiency.  Each grid in the batch must have
 /// fewer than 2^31 total voxels; the topology builders enforce this at
 /// construction time.
 struct GatherScatterDefaultTopology {
@@ -102,7 +102,8 @@ void validateGatherScatterDefaultTopology(GridBatchData const &fine_grid,
                                           GridBatchData const &coarse_grid,
                                           GatherScatterDefaultTopology const &topology);
 
-/// @brief Build a compacted forward topology via two-pass atomic counting.
+/// @brief Build a compacted forward topology by two-pass counting: on CUDA, atomic-free
+/// (per-warp tap counts and a scan; each tap's pairs in output voxel order); on CPU, with atomics.
 /// @param feature_grid  Grid batch containing the input feature voxels.
 /// @param output_grid   Grid batch containing the output voxels.
 /// @param kernel_size   Spatial kernel dimensions [k0, k1, k2].
@@ -114,7 +115,8 @@ gatherScatterDefaultSparseConvTopology(GridBatchData const &feature_grid,
                                        nanovdb::Coord kernel_size,
                                        nanovdb::Coord stride);
 
-/// @brief Build a compacted transposed topology via two-pass atomic counting.
+/// @brief Build a compacted transposed topology by two-pass counting: on CUDA, atomic-free
+/// (per-warp tap counts and a scan; each tap's pairs in output voxel order); on CPU, with atomics.
 /// @param feature_grid  Grid batch containing the input feature voxels.
 /// @param output_grid   Grid batch containing the output voxels.
 /// @param kernel_size   Spatial kernel dimensions [k0, k1, k2].
@@ -172,8 +174,8 @@ gatherScatterDefaultSparseConvTransposeBackward(torch::Tensor grad_output,
 /// can reach every code path. Unset fields leave the heuristics in charge. For tests and
 /// benchmarks only.
 struct GatherScatterDefaultTestOverrides {
-    /// Iterate the topology build's output voxels through the VoxelBlockManager (CUDA only)
-    /// instead of the leaf scan.
+    /// Build the topology with the VoxelBlockManager builder (CUDA only; the default there)
+    /// instead of the two-pass leaf scan.
     std::optional<bool> vbmIteration;
 };
 void setGatherScatterDefaultTestOverrides(GatherScatterDefaultTestOverrides const &overrides);
