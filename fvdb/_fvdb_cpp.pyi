@@ -201,6 +201,7 @@ def _masked_igemm_set_test_overrides(
     weight_row_splits: int | None = None,
     local_row_order: bool | None = None,
     vbm_iteration: bool | None = None,
+    probe_batch_rows: int | None = None,
 ) -> None: ...
 def rasterize_num_contributing_gaussians(
     means2d: torch.Tensor,
