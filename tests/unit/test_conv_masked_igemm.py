@@ -47,6 +47,11 @@ def _shell_grid(res: int) -> GridBatch:
     return GridBatch.from_ijk(JaggedTensor([ijk.int().cuda()]))
 
 
+# Voxels one CUDA block of a VBM launch covers per grid-stride step: kVbmForEachBlockDim in
+# src/fvdb/detail/utils/cuda/ForEachVbmCUDA.cuh (kVbmBlocksPerCudaBlock * VbmCache::kBlockWidth).
+_VBM_VOXELS_PER_CUDA_BLOCK = 256
+
+
 @contextlib.contextmanager
 def _overrides(**kwargs):
     """Force masked_igemm choices that otherwise depend on grid size and the GPU."""
@@ -382,6 +387,33 @@ class TestMaskedIGemm(unittest.TestCase):
         self.assertEqual(topo.reverse_map is None, ref.reverse_map is None)
         if ref.reverse_map is not None:
             self.assertTrue(torch.equal(topo.reverse_map, ref.reverse_map), "reverse_map")
+
+    def test_large_kernel_capped_vbm_launch_matches_leaf_scan(self):
+        # Kernels of more than 32 taps probe through the VBM with one CUDA block per SM, a grid-
+        # stride loop over the row grid. This grid has more voxels than the capped launch covers
+        # in one step, so threads visit several voxels.
+        sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        grid = _random_grid(3 * sms * _VBM_VOXELS_PER_CUDA_BLOCK, 48)
+        self.assertGreater(grid.total_voxels, sms * _VBM_VOXELS_PER_CUDA_BLOCK)
+        for kernel_size, stride in (((5, 5, 5), 1), ((5, 5, 5), 2)):
+            output = grid if stride == 1 else grid.conv_grid(kernel_size, stride)
+            with _overrides(vbm_iteration=False):
+                ref = _build_topology(grid, output, kernel_size, stride)
+            with _overrides(vbm_iteration=True):  # the capped VBM launch
+                topo = _build_topology(grid, output, kernel_size, stride)
+            for name in (
+                "neighbor_map",
+                "neighbor_offsets",
+                "row_masks",
+                "sorted_rows",
+                "pair_in",
+                "pair_out",
+                "pair_offsets",
+            ):
+                self.assertTrue(torch.equal(getattr(topo, name), getattr(ref, name)), f"{name} s{stride}")
+            self.assertEqual(topo.reverse_map is None, ref.reverse_map is None)
+            if ref.reverse_map is not None:
+                self.assertTrue(torch.equal(topo.reverse_map, ref.reverse_map), f"reverse_map s{stride}")
 
     # ---- Kernels of more than 32 taps (multi-word tap masks, chunked neighbor staging) ----
 
