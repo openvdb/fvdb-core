@@ -172,6 +172,38 @@ class DualContourTests(unittest.TestCase):
         self.assertGreater(float(cos.min()), 0.8)
         self.assertGreater(float(cos.mean()), 0.99)
 
+    def test_dc_anisotropic_normals_are_world_space(self):
+        """On anisotropic voxels the index-space SDF gradient points away from the world-space
+        normal; DC maps it to world space, so the emitted normals of a world-space sphere SDF stay
+        radial and the triangles stay outward-facing (positive signed volume)."""
+        voxel_size = torch.tensor([0.04, 0.08, 0.02])
+        half = (0.45 / voxel_size).ceil().long().tolist()
+        axes = [torch.arange(-h, h + 1, device=self.device) for h in half]
+        ijk = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+        grid = fvdb.Grid.from_ijk(ijk.int(), voxel_size=voxel_size.tolist())
+        phi = (grid.ijk.float() * voxel_size.to(self.device)).norm(dim=1) - self.R
+        for kwargs in ({}, {"reduce": 2}, {"adaptivity": 0.5}):
+            v, f, n = grid.dual_contour(phi, **kwargs)
+            radial = v / v.norm(dim=1, keepdim=True).clamp_min(1e-9)
+            cos = (n * radial).sum(dim=1)
+            self.assertGreater(float(cos.mean()), 0.98, kwargs)
+            self.assertGreater(float(cos.min()), 0.8, kwargs)
+            tri = v[f.long()]
+            volume = float((tri[:, 0] * torch.linalg.cross(tri[:, 1], tri[:, 2])).sum()) / 6.0
+            exact = 4.0 / 3.0 * torch.pi * self.R**3
+            self.assertAlmostEqual(volume / exact, 1.0, delta=0.05, msg=str(kwargs))
+
+    def test_dc_adaptive_topology_is_deterministic(self):
+        """The adaptive pass sums block normals in fixed point, so which blocks collapse -- and hence
+        which triangles are emitted -- are the same on every run. The double-atomic QEF sums may
+        differ in the last bits of the vertex positions, and so may flip the winding of a
+        near-degenerate triangle, so the triangles are compared as vertex sets."""
+        v0, f0, _ = self.mesh_grid.dual_contour(self.phi, iso=0.0, adaptivity=0.5)
+        for _ in range(3):
+            v, f, _ = self.mesh_grid.dual_contour(self.phi, iso=0.0, adaptivity=0.5)
+            self.assertTrue(torch.equal(f.sort(dim=1).values, f0.sort(dim=1).values))
+            self.assertTrue(torch.allclose(v, v0, atol=1e-5))
+
     def test_dc_sphere_is_valid_closed_genus0(self):
         """A closed sphere mesh is a well-formed genus-0 manifold: non-empty, face indices in range,
         every triangle non-degenerate, one normal per vertex (n.shape == v.shape), no boundary or
@@ -210,8 +242,9 @@ class DualContourTests(unittest.TestCase):
     def _assert_batch_matches_single(self, gb, field, exact=True, **kwargs):
         """Mesh the batch at once and each grid on its own, and compare grid by grid. ``exact``
         requires bitwise equality (the non-decimated path is deterministic); otherwise the vertex and
-        face counts must match and the positions agree to float tolerance (decimation accumulates
-        cluster QEFs with double atomics, whose summation order varies)."""
+        face counts and the faces' vertex sets must match and the positions agree to float tolerance
+        (decimation accumulates cluster QEFs with double atomics, whose summation order varies, and
+        can flip the winding of a near-degenerate triangle)."""
         vb, fb, nb = fvdb.functional.dual_contour_batch(gb, field, **kwargs)
         for i in range(gb.grid_count):
             single = gb[i]
@@ -228,7 +261,7 @@ class DualContourTests(unittest.TestCase):
                 self.assertTrue(torch.equal(n, ns.jdata), f"grid {i} normals")
             else:
                 self.assertTrue(torch.allclose(v, vs.jdata, atol=1e-5), f"grid {i} vertices")
-                self.assertTrue(torch.equal(f, fs.jdata), f"grid {i} faces")
+                self.assertTrue(torch.equal(f.sort(dim=1).values, fs.jdata.sort(dim=1).values), f"grid {i} faces")
 
     def test_dc_batch_is_bitwise_per_grid(self):
         """The whole batch is meshed in one pass, but each grid's slice must be bitwise identical to

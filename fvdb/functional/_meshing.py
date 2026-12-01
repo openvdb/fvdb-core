@@ -96,8 +96,9 @@ def dual_contour_batch(
     Places one vertex per surface cell by minimizing a quadratic error function from the cell's edge
     zero-crossings and SDF-gradient normals (sharp-feature preserving), with optional cluster-collapse
     decimation. Requires a narrow-band SDF with a >= ~3-voxel band for a watertight result (e.g. from
-    :func:`rebuild_narrow_band_batch`). CUDA only. Vertex placement and normals are computed in index
-    space, so they are exact for isotropic voxel sizes and approximate for strongly anisotropic ones.
+    :func:`rebuild_narrow_band_batch`). CUDA only. Normals are mapped to world space, so they stay
+    correct for anisotropic voxel sizes; vertex placement and the adaptivity flatness angle are
+    evaluated in index space.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -127,8 +128,8 @@ def dual_contour_single(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Extract a dual-contouring (DC + QEF) mesh from an SDF on a single grid.
 
-    CUDA only. Vertex placement and normals are computed in index space, so they are exact for isotropic
-    voxel sizes and approximate for strongly anisotropic ones.
+    CUDA only. Normals are mapped to world space, so they stay correct for anisotropic voxel sizes;
+    vertex placement and the adaptivity flatness angle are evaluated in index space.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.

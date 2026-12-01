@@ -1511,8 +1511,8 @@ class Grid:
         Places one vertex per surface cell via quadratic-error-function minimization (sharp-feature
         preserving), with optional cluster-collapse decimation. Needs a narrow-band SDF with a
         >= ~3-voxel band for a watertight result (e.g. from :meth:`rebuild_narrow_band`). CUDA only.
-        Vertex placement and normals are computed in index space, so they are exact for isotropic voxel
-        sizes and approximate for strongly anisotropic ones.
+        Normals are mapped to world space, so they stay correct for anisotropic voxel sizes; vertex
+        placement and the adaptivity flatness angle are evaluated in index space.
 
         Args:
             field (torch.Tensor): Per-voxel signed distance values, finite as float32, shape ``(num_voxels,)`` or ``(num_voxels, 1)``.

@@ -79,6 +79,11 @@ static constexpr int64_t kMaxChunkVoxels = int64_t(1) << 22;
 // (placeQefVerticesKernel and clusterSolveKernel); see placeQefVerticesKernel.
 static constexpr double kQefTikhonovLambda = 0.05;
 
+// Fixed-point scale of the adaptive pass's block normal sums: a unit-normal component, clamped to
+// [-1, 1] (rsqrtf can overshoot by an ulp or two), scales to at most 2^32, so a chunk's fewer than
+// 2^31 surface cells sum to less than 2^63 in int64.
+static constexpr double kNormalSumScale = 4294967296.0; // 2^32
+
 // CUDA warp width for surfaceBoundsKernel's warp reduction (this op is CUDA-only; c10's
 // C10_WARP_SIZE is not a host-side compile-time constant).
 static constexpr int kWarpSize = 32;
@@ -330,9 +335,8 @@ gatherFusedKernel(const BatchVbm vbm,
             (int32_t)slotOf(geometry.usedSpokes[column]);
     }
 
-    // central-difference gradient (inactive face stencil==0 -> use the centre value). Computed in
-    // index space; normalised, this is the correct world normal for isotropic voxels (the uniform
-    // scale cancels) -- the assumption of the SDF ops this consumes. See the note in DualContour.h.
+    // central-difference gradient (inactive face stencil==0 -> use the centre value), in index
+    // space; the vertex kernels map it to world space for the reference normals.
     const float centerSdf = sdf[centerIndex];
     auto faceValue        = [&](int spoke) {
         const int64_t neighbor = slotOf(spoke);
@@ -426,8 +430,8 @@ computeEdgeCrossing(int edge,
 /// normal equations
 ///   A x = b,   A = sum_i n_i n_i^T,   b = sum_i n_i (n_i . p_i),
 /// solved below (re-centred on the crossing centroid and Tikhonov-regularised for stability). Also
-/// stores the centre voxel's SDF gradient as the per-vertex reference normal (used to orient the
-/// triangles, and emitted as the output normal once normalised).
+/// stores the centre voxel's SDF gradient, mapped to world space, as the per-vertex reference
+/// normal (used to orient the triangles, and emitted as the output normal once normalised).
 /// Method: [Ju et al. 2002]; the QEF is the quadric error metric of [Garland & Heckbert 1997]; the
 /// tangent-plane feature point is [Kobbelt et al. 2001]. (See the reference list at the top.)
 __global__ void
@@ -539,11 +543,16 @@ placeQefVerticesKernel(const int32_t *surfaceCells,
     outVertices[cellOrdinal * 3 + 0] = worldPos[0];
     outVertices[cellOrdinal * 3 + 1] = worldPos[1];
     outVertices[cellOrdinal * 3 + 2] = worldPos[2];
-    // reference normal = the centre voxel's SDF gradient; orients the triangles and (once
-    // normalised) becomes the emitted per-vertex normal.
-    outRefNormal[cellOrdinal * 3 + 0] = gradient[int64_t(cellValueIndex) * 3 + 0];
-    outRefNormal[cellOrdinal * 3 + 1] = gradient[int64_t(cellValueIndex) * 3 + 1];
-    outRefNormal[cellOrdinal * 3 + 2] = gradient[int64_t(cellValueIndex) * 3 + 2];
+    // reference normal = the centre voxel's SDF gradient mapped to world space (index -> world
+    // scales each axis by 1/scale, so a gradient scales by `scale`, the inverse transpose); it
+    // orients the world-space triangles and (once normalised) becomes the emitted normal.
+    const nanovdb::Vec3f gradientScale = transform.scale<float>();
+    outRefNormal[cellOrdinal * 3 + 0] =
+        gradient[int64_t(cellValueIndex) * 3 + 0] * gradientScale[0];
+    outRefNormal[cellOrdinal * 3 + 1] =
+        gradient[int64_t(cellValueIndex) * 3 + 1] * gradientScale[1];
+    outRefNormal[cellOrdinal * 3 + 2] =
+        gradient[int64_t(cellValueIndex) * 3 + 2] * gradientScale[2];
 }
 
 /// @brief (connectivity) Dual-contouring connectivity is the dual of marching cubes: wherever a
@@ -708,9 +717,12 @@ orientTrianglesKernel(int64_t numTriangles,
 // whose cells' edge normals are well aligned). Each cell's QEF is summed into its cluster
 // (clusterQefAccumKernel) and a single merged vertex is solved per cluster (clusterSolveKernel);
 // connectivity then merges for free, since quads referencing cells that collapsed to the same
-// vertex become degenerate and are dropped. NOTE: the per-cluster accumulation uses double
-// atomicAdd, so the summation order -- and hence the exact decimated vertex positions -- are not
-// bit-reproducible run to run.
+// vertex become degenerate and are dropped. Each cluster vertex is clamped to the cluster's box:
+// its block, or for a full-detail cell of the adaptive pass, its cell. NOTE: the per-cluster
+// accumulation uses double atomicAdd, so the summation order -- and hence the last bits of the
+// decimated vertex positions, and the winding of a near-degenerate triangle oriented from them --
+// are not bit-reproducible run to run. The adaptive pass sums its block normals in fixed point
+// (integer atomics), so which blocks collapse, and so which triangles are emitted, does not vary.
 // This is a simplified, single-level form of the octree-based adaptive DC simplification of [Ju et
 // al. 2002]; OpenVDB's VolumeToMesh instead does the full seam-stitched octree region merge.
 
@@ -798,9 +810,10 @@ cellKeyFrame(int64_t i,
             voxelCoord[int64_t(cellValueIndex) * 3 + 2] - params[kKeyOriginZ]};
 }
 
-/// @brief Uniform-block cluster key (also the coarse-block key reused in the adaptive pass). Each
-/// grid's keys lie in its own [kKeyBase, kKeyBase + kKeyFineCount) range, so no cluster spans
-/// grids.
+/// @brief Block cluster key: the uniform cluster key, and the coarse-block key of the adaptive
+/// pass. Each grid's keys lie in its own [kKeyBase, kKeyBase + 2 * kKeyFineCount) range, so no
+/// cluster spans grids; block keys take its upper half, past the fine (per-cell) keys, so a
+/// cluster's key tells whether its box is a block or a cell (clusterSolveKernel).
 __global__ void
 clusterKeyKernel(const int32_t *surfaceCells,
                  const int32_t *surfaceGrid,
@@ -813,38 +826,34 @@ clusterKeyKernel(const int32_t *surfaceCells,
     if (i >= numSurfaceCells)
         return;
     const CellKeyFrame f = cellKeyFrame(i, surfaceCells, surfaceGrid, voxelCoord, gridKeyParams);
-    clusterKeys[i]       = f.params[kKeyBase] + packKey(f.localX / blockSize,
-                                                  f.localY / blockSize,
-                                                  f.localZ / blockSize,
-                                                  f.params[kKeySpanY],
-                                                  f.params[kKeySpanZ]);
+    clusterKeys[i]       = f.params[kKeyBase] + f.params[kKeyFineCount] +
+                     packKey(f.localX / blockSize,
+                             f.localY / blockSize,
+                             f.localZ / blockSize,
+                             f.params[kKeySpanY],
+                             f.params[kKeySpanZ]);
 }
 
-/// @brief Adaptive cluster key: a cell in a flat block takes its coarse-block id (so the whole
-/// block collapses to one vertex); a cell in a feature block takes its own per-voxel key (so it
-/// stays full detail). Within the grid's key range the flat-block keys are offset by kKeyFineCount
-/// so the fine and coarse key spaces can never collide.
+/// @brief Adaptive cluster key, over the block keys of clusterKeyKernel: a cell in a flat block
+/// keeps its block key (so the whole block collapses to one vertex); a cell in a feature block
+/// takes its own fine key (so it stays full detail). The fine keys lie below the grid's block keys,
+/// so the two key spaces can never collide.
 __global__ void
 clusterKeyAdaptiveKernel(const int32_t *surfaceCells,
                          const int32_t *surfaceGrid,
                          int64_t numSurfaceCells,
                          const int32_t *voxelCoord,
                          const int64_t *gridKeyParams,
-                         int blockSize,
                          const int32_t *blockOfCell,
                          const uint8_t *blockIsFlat,
                          long long *clusterKeys) {
     int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= numSurfaceCells)
+    if (i >= numSurfaceCells || blockIsFlat[blockOfCell[i]])
         return;
-    const CellKeyFrame f  = cellKeyFrame(i, surfaceCells, surfaceGrid, voxelCoord, gridKeyParams);
-    const long long spanY = f.params[kKeySpanY], spanZ = f.params[kKeySpanZ];
-    if (blockIsFlat[blockOfCell[i]])
-        clusterKeys[i] =
-            f.params[kKeyBase] + f.params[kKeyFineCount] +
-            packKey(f.localX / blockSize, f.localY / blockSize, f.localZ / blockSize, spanY, spanZ);
-    else
-        clusterKeys[i] = f.params[kKeyBase] + packKey(f.localX, f.localY, f.localZ, spanY, spanZ);
+    const CellKeyFrame f = cellKeyFrame(i, surfaceCells, surfaceGrid, voxelCoord, gridKeyParams);
+    clusterKeys[i] =
+        f.params[kKeyBase] +
+        packKey(f.localX, f.localY, f.localZ, f.params[kKeySpanY], f.params[kKeySpanZ]);
 }
 
 /// @brief Accumulate the per-cluster QEF: each surface cell builds the same 12-edge normal-equation
@@ -923,12 +932,13 @@ clusterQefAccumKernel(const int32_t *surfaceCells,
 }
 
 /// @brief Solve one vertex per cluster from its accumulated QEF -- same centroid re-centring +
-/// kQefTikhonovLambda regularisation as placeQefVerticesKernel -- clamp it within +/- blockSize of
-/// the cluster centroid, then write the world-space vertex and its reference normal (the summed
-/// cluster normal).
+/// kQefTikhonovLambda regularisation as placeQefVerticesKernel -- clamp it to the cluster's box
+/// (unpacked from its key: its cell for a fine key, its block for a block key), then write the
+/// world-space vertex and its reference normal (the summed cluster normal, mapped to world space).
 __global__ void
 clusterSolveKernel(int64_t numClusters,
                    const int32_t *clusterGrid,
+                   const int64_t *clusterKey,
                    const double *normalMatrix,
                    const double *normalRhs,
                    const double *crossingSum,
@@ -957,22 +967,33 @@ clusterSolveKernel(int64_t numClusters,
                      normalRhs[clusterId * 3 + 2] + kQefTikhonovLambda * crossingCentroid[2]};
     double solution[3];
     solveSymmetric3x3(regularizedMatrix, rhs, solution);
-    for (int axis = 0; axis < 3; ++axis)
-        solution[axis] = fmin(fmax(solution[axis], crossingCentroid[axis] - blockSize),
-                              crossingCentroid[axis] + blockSize);
-    // back from the grid's key frame to index space, then to world with the grid's transform
+    // the cluster's box in the grid's key frame, unpacked from its key
     const int32_t grid    = clusterGrid[clusterId];
     const int64_t *params = gridKeyParams + int64_t(grid) * kNumGridKeyParams;
-    auto worldPos =
-        batchAcc.primalTransform(grid).applyInv<float>((float)(solution[0] + params[kKeyOriginX]),
-                                                       (float)(solution[1] + params[kKeyOriginY]),
-                                                       (float)(solution[2] + params[kKeyOriginZ]));
-    vertices[clusterId * 3 + 0]  = worldPos[0];
-    vertices[clusterId * 3 + 1]  = worldPos[1];
-    vertices[clusterId * 3 + 2]  = worldPos[2];
-    refNormal[clusterId * 3 + 0] = (float)normalSum[clusterId * 3 + 0];
-    refNormal[clusterId * 3 + 1] = (float)normalSum[clusterId * 3 + 1];
-    refNormal[clusterId * 3 + 2] = (float)normalSum[clusterId * 3 + 2];
+    int64_t key           = clusterKey[clusterId] - params[kKeyBase];
+    const bool fine       = key < params[kKeyFineCount];
+    if (!fine)
+        key -= params[kKeyFineCount];
+    const int64_t spanY = params[kKeySpanY], spanZ = params[kKeySpanZ];
+    const int64_t boxCell[3] = {key / (spanY * spanZ), (key / spanZ) % spanY, key % spanZ};
+    const double boxSize     = fine ? 1.0 : double(blockSize);
+    for (int axis = 0; axis < 3; ++axis) {
+        const double lo = double(boxCell[axis]) * boxSize;
+        solution[axis]  = fmin(fmax(solution[axis], lo), lo + boxSize);
+    }
+    // back from the grid's key frame to index space, then to world with the grid's transform
+    const VoxelCoordTransform &transform = batchAcc.primalTransform(grid);
+    auto worldPos = transform.applyInv<float>((float)(solution[0] + params[kKeyOriginX]),
+                                              (float)(solution[1] + params[kKeyOriginY]),
+                                              (float)(solution[2] + params[kKeyOriginZ]));
+    vertices[clusterId * 3 + 0] = worldPos[0];
+    vertices[clusterId * 3 + 1] = worldPos[1];
+    vertices[clusterId * 3 + 2] = worldPos[2];
+    // the summed index-space normal, mapped to world space as in placeQefVerticesKernel
+    const nanovdb::Vec3f gradientScale = transform.scale<float>();
+    refNormal[clusterId * 3 + 0]       = (float)normalSum[clusterId * 3 + 0] * gradientScale[0];
+    refNormal[clusterId * 3 + 1]       = (float)normalSum[clusterId * 3 + 1] * gradientScale[1];
+    refNormal[clusterId * 3 + 2]       = (float)normalSum[clusterId * 3 + 2] * gradientScale[2];
 }
 
 /// @brief Per-grid bounds of the surface-cell coords: bounds[g] = [min x,y,z, max x,y,z] over grid
@@ -1051,13 +1072,15 @@ struct ScratchOptions {
 /// device) from the surface cells' coords and grids, without a host sync. Each grid's key origin is
 /// its minimum surface-cell coord and its spans cover its surface cells, exactly as when each grid
 /// was meshed on its own; the key bases then give each grid a disjoint range of
-/// 2 * kKeyFineCount keys (fine keys, then the adaptive pass's coarse keys). Grids without surface
+/// 2 * kKeyFineCount keys (fine keys, then block keys: the uniform cluster keys and the adaptive
+/// pass's coarse-block keys). Grids without surface
 /// cells get empty spans and an empty key range.
 ///
 /// The keys are packed into int64, so the total key range must stay below 2^63. `keyOverflow` is
 /// set to a device bool that is true when it may not (checked in double against 2^62, leaving
-/// headroom for rounding). Overflowed keys only mis-merge clusters (the dense relabels keep every
-/// cluster id in range), so the caller reads the flag back with its next host sync and throws then.
+/// headroom for rounding). Overflowed keys only mis-merge clusters and mis-clamp their vertices
+/// (no out-of-range indexing: the dense relabels keep every cluster id in range), so the caller
+/// reads the flag back with its next host sync and throws then.
 static torch::Tensor
 buildGridKeyParams(const int32_t *surfaceCells,
                    const int32_t *surfaceGrid,
@@ -1294,19 +1317,29 @@ meshChunk(const GridBatchData &batchHdl,
             torch::Tensor blockOfCellBuf = denseRelabel(clusterKeyBuf, numBlocks);
             // a block is "flat" when the mean magnitude of its cells' unit normals (i.e. how
             // aligned they are) clears cos(threshold); flat blocks then collapse to one vertex. The
-            // scatter-adds and per-block reduction are index_add_ + a vectorized comparison
-            // (index_add_ rather than bincount, which reads the maximum back to the host).
-            torch::Tensor blockNormalSum =
-                torch::zeros({numBlocks, 3}, opts.f32)
-                    .index_add_(0, blockOfCellBuf, cellNormalBuf.view({-1, 3}));
+            // normals are summed in fixed point (kNormalSumScale), whose integer scatter-adds give
+            // the same sums in any order, so which blocks are flat does not vary from run to run.
+            // The scatter-adds are index_add_ (rather than bincount, which reads the maximum back
+            // to the host) and the per-block test a vectorized comparison.
+            const torch::Tensor fixedPointNormals = cellNormalBuf.view({-1, 3})
+                                                        .to(torch::kFloat64)
+                                                        .clamp(-1.0, 1.0)
+                                                        .mul(kNormalSumScale)
+                                                        .round()
+                                                        .to(torch::kInt64);
+            torch::Tensor blockNormalSum = torch::zeros({numBlocks, 3}, opts.i64)
+                                               .index_add_(0, blockOfCellBuf, fixedPointNormals);
             torch::Tensor blockCellCount =
-                torch::zeros({numBlocks}, opts.f32)
-                    .index_add_(0, blockOfCellBuf, torch::ones({numSurfaceCells}, opts.f32))
+                torch::zeros({numBlocks}, opts.i64)
+                    .index_add_(0, blockOfCellBuf, torch::ones({numSurfaceCells}, opts.i64))
                     .clamp_min(1);
+            // rounded to float like NanoVDB DualContour's threshold, so both classify blocks alike
             const float flatCosThreshold =
                 (float)std::cos(adaptivity * 60.0 * nanovdb::math::pi<double>() / 180.0);
             torch::Tensor blockFlatBuf =
-                (blockNormalSum.norm(2, /*dim=*/1) / blockCellCount >= flatCosThreshold)
+                (blockNormalSum.to(torch::kFloat64).div(kNormalSumScale).norm(2, /*dim=*/1) /
+                     blockCellCount.to(torch::kFloat64) >=
+                 double(flatCosThreshold))
                     .to(torch::kUInt8);
             clusterKeyAdaptiveKernel<<<GET_BLOCKS(numSurfaceCells, DEFAULT_BLOCK_DIM),
                                        DEFAULT_BLOCK_DIM,
@@ -1316,7 +1349,6 @@ meshChunk(const GridBatchData &batchHdl,
                                                  numSurfaceCells,
                                                  voxelCoord,
                                                  gridKeyParams,
-                                                 blockSize,
                                                  blockOfCellBuf.data_ptr<int32_t>(),
                                                  blockFlatBuf.data_ptr<uint8_t>(),
                                                  clusterKeys);
@@ -1331,9 +1363,13 @@ meshChunk(const GridBatchData &batchHdl,
             return emptyChunk();
         // every cell of a cluster is in the same grid (the key ranges are disjoint per grid), so
         // this scatter is race-free in value; clusters are sorted by key and so grouped by grid.
-        vertexGrid = torch::empty({numClusters}, opts.i64)
-                         .index_put_({clusterIdBuf.to(torch::kInt64)}, surfaceGridLong);
-        torch::Tensor clusterGridBuf   = vertexGrid.to(torch::kInt32);
+        const torch::Tensor clusterIdLong = clusterIdBuf.to(torch::kInt64);
+        vertexGrid =
+            torch::empty({numClusters}, opts.i64).index_put_({clusterIdLong}, surfaceGridLong);
+        torch::Tensor clusterGridBuf = vertexGrid.to(torch::kInt32);
+        // each cluster's key (shared by its cells, so this scatter is race-free in value too)
+        torch::Tensor clusterKeyOfClusterBuf =
+            torch::empty({numClusters}, opts.i64).index_put_({clusterIdLong}, clusterKeyBuf);
         torch::Tensor normalMatrixBuf  = torch::zeros({numClusters * 6}, opts.f64),
                       normalRhsBuf     = torch::zeros({numClusters * 3}, opts.f64),
                       crossingSumBuf   = torch::zeros({numClusters * 3}, opts.f64),
@@ -1366,6 +1402,7 @@ meshChunk(const GridBatchData &batchHdl,
                              0,
                              stream>>>(numClusters,
                                        clusterGridBuf.data_ptr<int32_t>(),
+                                       clusterKeyOfClusterBuf.data_ptr<int64_t>(),
                                        normalMatrixBuf.data_ptr<double>(),
                                        normalRhsBuf.data_ptr<double>(),
                                        crossingSumBuf.data_ptr<double>(),

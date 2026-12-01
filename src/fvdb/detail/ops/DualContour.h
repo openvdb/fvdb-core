@@ -31,13 +31,16 @@ namespace ops {
 /// kernel launches are a small constant per chunk rather than per grid, plus one sync per call to
 /// validate the field. Each grid's output is the same as meshing that grid alone: bitwise without
 /// decimation; with decimation, clusters never span grids, and only the order of the double-atomic
-/// cluster sums differs.
+/// cluster sums differs (the last bits of the decimated vertex positions, and so possibly the
+/// winding of a near-degenerate triangle; which triangles are emitted does not vary).
 ///
-/// @note Vertex placement and the emitted normals are computed in index space (the QEF and the
-///       central-difference gradient). This is exact for isotropic voxel sizes -- the assumption of
-///       the narrow-band SDF ops (reinitialize_sdf / rebuild_narrow_band) this op consumes, which
-///       use a scalar voxel size; for strongly anisotropic voxels the emitted normals are
-///       approximate.
+/// @note The QEF places each vertex in index space, clamped to its cell (or, when decimating, to
+/// its
+///       cluster's cell or block), and the adaptive flatness angle is measured in index space; both
+///       are approximate for anisotropic voxel sizes. The reference normals (the gradient, or a
+///       cluster's summed crossing normals) are mapped to world space by the inverse transpose of
+///       each grid's index-to-world transform before they orient the triangles and become the
+///       emitted normals, so those stay correct for anisotropic voxel sizes.
 ///
 /// @param batchHdl    Grid batch defining the sparse topology.
 /// @param field       Per-voxel signed field: a floating-point JaggedTensor of shape [B, -1]
