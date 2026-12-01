@@ -291,6 +291,8 @@ class TestMaskedIGemm(unittest.TestCase):
             _fvdb_cpp._masked_igemm_set_test_overrides(splits=0)
         with self.assertRaisesRegex(RuntimeError, "weight_row_splits must be at least 1"):
             _fvdb_cpp._masked_igemm_set_test_overrides(weight_row_splits=0)
+        with self.assertRaisesRegex(RuntimeError, "probe_batch_rows must be at least 1"):
+            _fvdb_cpp._masked_igemm_set_test_overrides(probe_batch_rows=0)
         _fvdb_cpp._masked_igemm_set_test_overrides()
 
     def test_rejects_kernel_beyond_shared_memory(self):
@@ -414,6 +416,29 @@ class TestMaskedIGemm(unittest.TestCase):
             self.assertEqual(topo.reverse_map is None, ref.reverse_map is None)
             if ref.reverse_map is not None:
                 self.assertTrue(torch.equal(topo.reverse_map, ref.reverse_map), f"reverse_map s{stride}")
+
+    def test_large_kernel_probe_batches_match_one_batch(self):
+        # Kernels of more than 32 taps probe rows in batches of at most 256 MiB of scratch and join
+        # the compacted batches into one neighbor list. Grids of very different density, in either
+        # order, must give the same result in many batches as in one.
+        r = torch.arange(24, device="cuda", dtype=torch.int32)
+        block = torch.stack(torch.meshgrid(r, r, r, indexing="ij"), -1).reshape(-1, 3)
+        sparse, dense = block * 6, block  # isolated voxels, and a dense block
+        names = ("neighbor_map", "neighbor_offsets", "row_masks", "sorted_rows", "pair_in", "pair_out", "pair_offsets")
+        for members in ((sparse, dense), (dense, sparse)):
+            grid = GridBatch.from_ijk(JaggedTensor(list(members)))
+            for kernel_size, stride in (((5, 5, 5), 1), ((3, 5, 3), 1), ((5, 5, 5), 2)):
+                output = grid if stride == 1 else grid.conv_grid(kernel_size, stride)
+                ref = _build_topology(grid, output, kernel_size, stride)
+                for batch_rows in (97, 4096):
+                    with _overrides(probe_batch_rows=batch_rows):
+                        topo = _build_topology(grid, output, kernel_size, stride)
+                    what = f"{kernel_size} s{stride} rows={batch_rows}"
+                    for name in names:
+                        self.assertTrue(torch.equal(getattr(topo, name), getattr(ref, name)), f"{name} {what}")
+                    self.assertEqual(topo.reverse_map is None, ref.reverse_map is None)
+                    if ref.reverse_map is not None:
+                        self.assertTrue(torch.equal(topo.reverse_map, ref.reverse_map), f"reverse_map {what}")
 
     # ---- Kernels of more than 32 taps (multi-word tap masks, chunked neighbor staging) ----
 

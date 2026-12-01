@@ -788,9 +788,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         [](std::optional<int> splits,
            std::optional<int> weightRowSplits,
            std::optional<bool> localRowOrder,
-           std::optional<bool> vbmIteration) {
+           std::optional<bool> vbmIteration,
+           std::optional<int64_t> probeBatchRows) {
             fvdb::detail::ops::setMaskedIGemmTestOverrides(
-                {splits, weightRowSplits, localRowOrder, vbmIteration});
+                {splits, weightRowSplits, localRowOrder, vbmIteration, probeBatchRows});
         },
         "For tests: force masked_igemm choices that otherwise depend on grid size, kernel size and the "
         "device. "
@@ -798,7 +799,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("splits")            = py::none(),
         py::arg("weight_row_splits") = py::none(),
         py::arg("local_row_order")   = py::none(),
-        py::arg("vbm_iteration")     = py::none());
+        py::arg("vbm_iteration")     = py::none(),
+        py::arg("probe_batch_rows")  = py::none());
 }
 
 TORCH_LIBRARY(fvdb, m) {

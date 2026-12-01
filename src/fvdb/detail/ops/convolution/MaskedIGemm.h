@@ -116,6 +116,9 @@ struct MaskedIGemmTestOverrides {
         weightRowSplits;               ///< split the weight gradient by output rows, this many ways
     std::optional<bool> localRowOrder; ///< Gray order windowed to nearby rows instead of global
     std::optional<bool> vbmIteration;  ///< neighbor-map builders iterate rows through the VBM
+    std::optional<int64_t>
+        probeBatchRows; ///< rows per probe batch of kernels of more than 32 taps (at least 1; at
+                        ///< most the default, which keeps a batch's scratch under 256 MiB)
 };
 void setMaskedIGemmTestOverrides(MaskedIGemmTestOverrides const &overrides);
 

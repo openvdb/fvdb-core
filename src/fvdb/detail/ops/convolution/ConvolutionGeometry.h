@@ -11,6 +11,7 @@
 
 #include <c10/util/Exception.h>
 
+#include <concepts>
 #include <cstdint>
 #include <limits>
 
@@ -87,6 +88,20 @@ class ConvolutionGeometry {
         return nanovdb::Coord(static_cast<int32_t>(tapIndex / yz),
                               static_cast<int32_t>((tapIndex / mKernelSize[2]) % mKernelSize[1]),
                               static_cast<int32_t>(tapIndex % mKernelSize[2]));
+    }
+
+    /// @brief Call @p visit(tapIndex, tap) for every tap in tapIndex order, the order tapCoord
+    /// inverts. Steps the coordinate in nested loops, so a per-voxel tap loop pays no integer
+    /// division per tap as tapCoord does.
+    template <typename Visit>
+        requires std::invocable<Visit &, int64_t, nanovdb::Coord const &>
+    __hostdev__ void
+    forEachTap(Visit &&visit) const {
+        int64_t tapIndex = 0;
+        for (int32_t i = 0; i < mKernelSize[0]; ++i)
+            for (int32_t j = 0; j < mKernelSize[1]; ++j)
+                for (int32_t l = 0; l < mKernelSize[2]; ++l, ++tapIndex)
+                    visit(tapIndex, nanovdb::Coord(i, j, l));
     }
 
     /// @brief Return the canonical fine-lattice offset of a zero-based tap coordinate.
