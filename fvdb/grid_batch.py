@@ -1074,8 +1074,8 @@ class GridBatch:
         sizes and approximate for strongly anisotropic ones.
 
         Args:
-            field (JaggedTensor): Per-voxel signed distance values, finite and jagged like the grid's voxels (one value per voxel).
-            iso (float): Isovalue at which to extract the surface.
+            field (JaggedTensor): Per-voxel signed distance values, finite as float32 and jagged like the grid's voxels (one value per voxel).
+            iso (float): Isovalue at which to extract the surface; must be finite as a float32 value.
             reduce (int): Uniform ``F x F x F`` cluster-collapse decimation block size. ``reduce=1`` is full detail only when ``adaptivity == 0``; when ``adaptivity > 0`` it instead sets the coarse-block size for the adaptive collapse (default ``8`` when ``reduce == 1``). Must be ``>= 1``.
             adaptivity (float): Curvature-adaptive decimation in ``[0, 1.5]`` (``0`` = off; values outside the range raise). When ``> 0``, flat blocks are collapsed while features keep full detail, so the mesh is simplified even at ``reduce=1``.
 

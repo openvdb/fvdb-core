@@ -1,7 +1,9 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
 #
+import re
 import unittest
+from pathlib import Path
 
 import torch
 
@@ -292,12 +294,25 @@ class DualContourTests(unittest.TestCase):
         self.mesh_grid.dual_contour(self.phi, adaptivity=0.0, reduce=1)
 
     def test_dc_rejects_non_finite_field(self):
-        """A NaN or inf in the field raises (it would otherwise silently classify as outside)."""
-        for bad in (float("nan"), float("inf")):
-            phi = self.phi.clone()
+        """A NaN or inf in the field raises (it would otherwise silently classify as outside), as does
+        a finite float64 value beyond the float32 range the kernels read (it would become inf)."""
+        for bad, dtype in ((float("nan"), torch.float32), (float("inf"), torch.float32), (1e300, torch.float64)):
+            phi = self.phi.to(dtype, copy=True)
             phi[0] = bad
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "finite"):
                 self.mesh_grid.dual_contour(phi)
+        self.mesh_grid.dual_contour(self.phi.double())  # an in-range float64 field is accepted
+
+    def test_max_chunk_voxels_mirrors_cpp(self):
+        """_DC_MAX_CHUNK_VOXELS must equal kMaxChunkVoxels in DualContour.cu, or the multi-chunk test
+        silently stops spanning several chunks. Needs the source tree (skipped without it)."""
+        src = Path(__file__).resolve().parents[2] / "src" / "fvdb" / "detail" / "ops" / "DualContour.cu"
+        if not src.is_file():
+            self.skipTest(f"source file not found: {src}")
+        match = re.search(r"kMaxChunkVoxels\s*=\s*int64_t\(1\)\s*<<\s*(\d+);", src.read_text())
+        self.assertIsNotNone(match, "kMaxChunkVoxels definition not found")
+        assert match is not None
+        self.assertEqual(1 << int(match.group(1)), _DC_MAX_CHUNK_VOXELS)
 
     def test_dc_rejects_multi_column_field(self):
         """A field whose jdata has more than one column raises, even when its total element count

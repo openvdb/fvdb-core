@@ -40,8 +40,9 @@ namespace ops {
 ///       approximate.
 ///
 /// @param batchHdl    Grid batch defining the sparse topology.
-/// @param field       Per-voxel signed field: a finite floating-point JaggedTensor of shape [B, -1]
-///                    (jdata (N,) or (N, 1)) whose offsets match the grid's voxel offsets.
+/// @param field       Per-voxel signed field: a floating-point JaggedTensor of shape [B, -1]
+///                    (jdata (N,) or (N, 1)), finite as float32, whose offsets match the grid's
+///                    voxel offsets.
 /// @param iso         Isovalue of the surface to extract; must be finite as a float32.
 /// @param reduce      Uniform F x F x F cluster-collapse decimation block size. reduce=1 is full
 ///                    resolution only when adaptivity==0; when adaptivity>0 it instead sets the

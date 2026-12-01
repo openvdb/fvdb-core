@@ -5,7 +5,8 @@
 // triangle mesh, with QEF vertex placement and optional cluster-collapse decimation. The 3x3x3 box
 // stencil is gathered once per voxel via the NanoVDB VoxelBlockManager. The whole batch is meshed
 // together in chunks of consecutive grids (bounded by kMaxChunkVoxels), so the host
-// synchronizations and kernel launches are a small constant per chunk rather than per grid.
+// synchronizations and kernel launches are a small constant per chunk rather than per grid, plus
+// one sync per call to validate the field.
 //
 // This follows the dual-contouring approach of OpenVDB's tools/VolumeToMesh.h, but places vertices
 // by minimising a quadratic error function (classic DC) rather than averaging the edge crossings
@@ -1175,8 +1176,8 @@ meshChunk(const GridBatchData &batchHdl,
     const uint64_t vbBegin = VbmCache::blockBase(chunkVoxelBase, gridBegin);
     const uint64_t vbEnd =
         gridEnd < numGrids ? VbmCache::blockBase(chunkVoxelEnd, gridEnd) : vbm.blockCount;
-    TORCH_CHECK(vbEnd - vbBegin <= uint64_t(std::numeric_limits<int32_t>::max()),
-                "dual_contour: too many VBM blocks in one chunk");
+    TORCH_CHECK_VALUE(vbEnd - vbBegin <= uint64_t(std::numeric_limits<int32_t>::max()),
+                      "dual_contour: too many VBM blocks in one chunk");
     gatherFusedKernel<<<uint32_t(vbEnd - vbBegin), kBlockWidth, 0, stream>>>(vbm,
                                                                              layout,
                                                                              vbBegin,
@@ -1496,9 +1497,10 @@ dualContour(const GridBatchData &batchHdl,
                       "field value count does not match the number of voxels in the grid");
     TORCH_CHECK_VALUE(field.num_outer_lists() == batchHdl.batchSize(),
                       "field batch size does not match the grid batch size");
-    // the kernels compare in float32, so iso must be finite as a float
-    TORCH_CHECK_VALUE(
-        std::isfinite(static_cast<float>(iso)), "iso must be a finite float32 value, got ", iso);
+    // the kernels compare in float32, so iso must be finite as a float (checked before the cast)
+    TORCH_CHECK_VALUE(std::isfinite(iso) && std::abs(iso) <= std::numeric_limits<float>::max(),
+                      "iso must be a finite float32 value, got ",
+                      iso);
     TORCH_CHECK_VALUE(reduce >= 1, "reduce must be >= 1, got ", reduce);
     // (a NaN adaptivity fails both comparisons)
     TORCH_CHECK_VALUE(
@@ -1511,9 +1513,15 @@ dualContour(const GridBatchData &batchHdl,
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(device.index()).stream();
     ScratchOptions opts(device);
 
+    // QEF accumulators are double; the SDF the kernels read stays float32
     torch::Tensor fieldData = field.jdata().contiguous();
+    if (fieldData.dim() != 1)
+        fieldData = fieldData.view({-1});
+    if (fieldData.scalar_type() != torch::kFloat32)
+        fieldData = fieldData.to(torch::kFloat32);
     // the field must be split per grid exactly as the grid's voxels are (the chunks slice it by the
-    // grid's voxel offsets), and finite (a NaN would classify as outside). One host sync for both.
+    // grid's voxel offsets), and finite as the float32 the kernels read (a NaN would classify as
+    // outside; a float64 value beyond the float32 range becomes inf). One host sync for both.
     const torch::Tensor &voxelOffsets = batchHdl.voxelOffsets();
     TORCH_CHECK_VALUE(field.joffsets().size(0) == voxelOffsets.size(0),
                       "field offsets do not match the grid's voxel offsets");
@@ -1524,12 +1532,8 @@ dualContour(const GridBatchData &batchHdl,
                       "field offsets do not match the grid's voxel offsets (each grid's list must "
                       "hold one value per voxel of that grid)");
     TORCH_CHECK_VALUE(fieldChecks[1].item<bool>(),
-                      "field must contain only finite values; leave no-data voxels inactive");
-    if (fieldData.dim() != 1)
-        fieldData = fieldData.view({-1});
-    if (fieldData.scalar_type() != torch::kFloat32)
-        fieldData =
-            fieldData.to(torch::kFloat32); // QEF accumulators are double; the SDF stays float32
+                      "field must contain only finite float32 values; leave no-data voxels "
+                      "inactive");
 
     // The batch's VBMs (built on first use) and their placement, shared by every chunk.
     const int64_t numGrids      = batchHdl.batchSize();
@@ -1545,12 +1549,12 @@ dualContour(const GridBatchData &batchHdl,
         int64_t numVoxels = batchHdl.numVoxelsAt(gridBegin);
         while (gridEnd < numGrids && numVoxels + batchHdl.numVoxelsAt(gridEnd) <= kMaxChunkVoxels)
             numVoxels += batchHdl.numVoxelsAt(gridEnd++);
-        TORCH_CHECK(numVoxels + 1 <= std::numeric_limits<int32_t>::max(),
-                    "dual_contour: grid ",
-                    gridBegin,
-                    " has too many voxels (",
-                    numVoxels,
-                    ") for int32 value indexing");
+        TORCH_CHECK_VALUE(numVoxels + 1 <= std::numeric_limits<int32_t>::max(),
+                          "dual_contour: grid ",
+                          gridBegin,
+                          " has too many voxels (",
+                          numVoxels,
+                          ") for int32 value indexing");
         if (numVoxels > 0) {
             chunks.push_back(meshChunk(batchHdl,
                                        vbm,
