@@ -144,9 +144,14 @@ static int64_t
 vbmCountTableBytes(GridBatchData const &outputGrid, int64_t K) {
     int64_t const numWarps =
         int64_t(outputGrid.vbm().blockCount) * (VbmCache::kBlockWidth / kWarpSize);
+    int64_t const maxBytes = std::numeric_limits<int64_t>::max();
+    // K can reach 2^62 (ConvolutionGeometry checks only that it fits int64), so check before
+    // multiplying; a saturated size is over any budget and takes the atomic builder.
+    if (K > maxBytes / int64_t(sizeof(int32_t)))
+        return maxBytes;
     int64_t const bytesPerWarp = K * int64_t(sizeof(int32_t));
-    if (numWarps > std::numeric_limits<int64_t>::max() / bytesPerWarp)
-        return std::numeric_limits<int64_t>::max();
+    if (numWarps > maxBytes / bytesPerWarp)
+        return maxBytes;
     return numWarps * bytesPerWarp;
 }
 
