@@ -103,16 +103,22 @@ ActiveVoxelsInBoundsMask(const GridBatchData &batchHdl,
     auto opts = torch::TensorOptions().dtype(torch::kBool).device(batchHdl.device());
     torch::Tensor outGridBoundsMask = torch::zeros({batchHdl.totalVoxels()}, opts);
 
-    torch::Tensor batchBboxes =
+    // Fill the (batchSize, 2, 3) [min, max] table on the host and copy it once. Writing it element
+    // by element into a device tensor launched six fill kernels per grid. On CUDA the host table is
+    // pinned so the copy is asynchronous (the caching host allocator keeps it alive until the
+    // copy completes) instead of synchronizing the stream.
+    const bool pinned = batchHdl.device().is_cuda();
+    torch::Tensor hostBboxes =
         torch::empty({batchHdl.batchSize(), 2, 3},
-                     torch::TensorOptions().dtype(torch::kInt32).device(batchHdl.device()));
-
+                     torch::TensorOptions().dtype(torch::kInt32).pinned_memory(pinned));
+    auto hostBboxesAcc = hostBboxes.accessor<int32_t, 3>();
     for (int64_t batchIdx = 0; batchIdx < batchHdl.batchSize(); batchIdx++) {
         for (int32_t dimIdx = 0; dimIdx < 3; dimIdx++) {
-            batchBboxes[batchIdx][0][dimIdx] = bboxMins[batchIdx][dimIdx];
-            batchBboxes[batchIdx][1][dimIdx] = bboxMaxs[batchIdx][dimIdx];
+            hostBboxesAcc[batchIdx][0][dimIdx] = bboxMins[batchIdx][dimIdx];
+            hostBboxesAcc[batchIdx][1][dimIdx] = bboxMaxs[batchIdx][dimIdx];
         }
     }
+    torch::Tensor batchBboxes = hostBboxes.to(batchHdl.device(), /*non_blocking=*/pinned);
 
     // create boolean mask of active voxels
     GetActiveVoxelsInBoundsMask<DeviceTag>(batchHdl, batchBboxes, outGridBoundsMask);
