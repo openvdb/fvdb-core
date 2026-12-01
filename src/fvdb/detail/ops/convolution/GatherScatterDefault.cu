@@ -91,13 +91,13 @@ checkTopologyPreconditions(GridBatchData const &feature_grid,
 // Set only by tests and benchmarks (setGatherScatterDefaultTestOverrides).
 constinit GatherScatterDefaultTestOverrides gTestOverrides;
 
-// Whether the topology build takes the CUDA VoxelBlockManager builder (buildTopologyVbmCuda) or
-// the two-pass leaf scan. CUDA always takes the VBM: 2.3-4.8x faster than the leaf scan on sparse
-// grids and even on dense ones (RTX PRO 6000, 0.2-2M voxels, k3/k5 s1 and k3 s2). A cold VBM build
-// adds ~20 us, so a fresh output grid costs no more than the leaf scan.
+// Whether the topology build walks the output voxels through the VoxelBlockManager or the leaf
+// scan. CUDA always takes the VBM: 2.3-4.8x faster than the leaf scan on sparse grids and even on
+// dense ones (RTX PRO 6000, 0.2-2M voxels, k3/k5 s1 and k3 s2). A cold VBM build adds ~20 us, so a
+// fresh output grid costs no more than the leaf scan.
 static bool
-useVbmBuilder(GridBatchData const &output_grid) {
-    if (!output_grid.device().is_cuda())
+useVbmIteration(GridBatchData const &outputGrid) {
+    if (!outputGrid.device().is_cuda())
         return false;
     return gTestOverrides.vbmIteration.value_or(true);
 }
@@ -121,11 +121,34 @@ useVbmBuilder(GridBatchData const &output_grid) {
 //
 // The count table holds one int32 per (tap, warp): K * blockCount * kBlockWidth / 8 bytes, about
 // K * outputVoxels / 8 when grids are large (each grid pads to whole VBM blocks), e.g. 90 MB for a
-// dense 2M-voxel k7 build whose pairs take 5.5 GB.
+// dense 2M-voxel k7 build whose pairs take 5.5 GB. The table is sized by the output voxels, not
+// the pairs, so a build with many output voxels and few pairs (scattered voxels, disjoint grids)
+// can need far more for it than for its result. Above kVbmCountTableBudgetBytes the build falls
+// back to the two-pass builder on the VBM, whose per-tap atomic counters take K int32s.
 
 constexpr int kWarpSize = 32;
 static_assert(VbmCache::kBlockWidth % kWarpSize == 0,
               "a warp's slots must lie in one VBM block, so it decodes one block together");
+
+// __ballot_sync member mask: all 32 lanes. Every lane reaches each ballot: lanes without a voxel
+// vote a miss instead of exiting, and the only early return is uniform across the warp (a warp's
+// slots lie in one VBM block, so they share vb).
+constexpr uint32_t kAllLanes = 0xffffffffu;
+
+// Keeps every benchmarked build on the count table (a dense 2M-voxel k7 table is 90 MB) while
+// bounding the extra memory: the fallback starts near 12.5M output voxels at k7 and 160M at k3.
+constexpr int64_t kVbmCountTableBudgetBytes = int64_t(512) << 20;
+
+// Bytes of buildTopologyVbmCuda's count table for this output grid: K * numWarps int32s.
+static int64_t
+vbmCountTableBytes(GridBatchData const &outputGrid, int64_t K) {
+    int64_t const numWarps =
+        int64_t(outputGrid.vbm().blockCount) * (VbmCache::kBlockWidth / kWarpSize);
+    int64_t const bytesPerWarp = K * int64_t(sizeof(int32_t));
+    if (numWarps > std::numeric_limits<int64_t>::max() / bytesPerWarp)
+        return std::numeric_limits<int64_t>::max();
+    return numWarps * bytesPerWarp;
+}
 
 template <bool kFill>
 __global__ void __launch_bounds__(::fvdb::_private::kVbmForEachBlockDim)
@@ -152,17 +175,18 @@ gsdVbmTopologyKernel(BatchVbm vbm,
 
     BatchVbmView const view(
         layout, uint32_t(vbm.numGrids), vbm.blockCount, vbm.firstLeafID, vbm.jumpMap);
-    uint32_t bi = 0;
+    uint32_t gridIdx = 0;
     nanovdb::Coord ijk;
     int64_t voxelIdx = 0;
     bool const valid =
-        ::fvdb::_private::decodeBatchVbmVoxel(view, layout, vb, slot, bi, ijk, voxelIdx);
+        ::fvdb::_private::decodeBatchVbmVoxel(view, layout, vb, slot, gridIdx, ijk, voxelIdx);
     if (!valid)
-        bi = 0; // any grid of the batch, only to construct the accessor below
+        gridIdx = 0; // any grid of the batch, only to construct the accessor below
 
     // Lanes without a voxel still vote (as misses) so every ballot has the full warp.
-    auto featTreeAcc          = featureAcc.grid(bi)->getAccessor();
-    int64_t const featBase    = featureAcc.voxelOffset(bi);
+    auto featTreeAcc = featureAcc.grid(gridIdx)->getAccessor();
+    // OnIndex value indices are 1-based (0 = inactive), so a hit is featBase + getValue - 1.
+    int64_t const featBase    = featureAcc.voxelOffset(gridIdx);
     uint32_t const lanesBelow = (1u << lane) - 1u;
     int64_t const K           = geometry.kernelVolume();
 
@@ -179,7 +203,7 @@ gsdVbmTopologyKernel(BatchVbm vbm,
             }
             hit = hit && featTreeAcc.isActive(probe);
         }
-        uint32_t const ballot = __ballot_sync(0xffffffffu, hit);
+        uint32_t const ballot = __ballot_sync(kAllLanes, hit);
         if constexpr (!kFill) {
             if (lane == 0 && ballot != 0)
                 warpTapCounts[k * numWarps + warp] = __popc(ballot);
@@ -193,17 +217,17 @@ gsdVbmTopologyKernel(BatchVbm vbm,
 }
 
 static GatherScatterDefaultTopology
-buildTopologyVbmCuda(GridBatchData const &feature_grid,
-                     GridBatchData const &output_grid,
-                     nanovdb::Coord kernel_size,
+buildTopologyVbmCuda(GridBatchData const &featureGrid,
+                     GridBatchData const &outputGrid,
+                     nanovdb::Coord kernelSize,
                      nanovdb::Coord stride,
                      ConvDirection direction) {
-    ConvolutionGeometry const geometry(kernel_size, stride);
+    ConvolutionGeometry const geometry(kernelSize, stride);
     int64_t const K            = geometry.kernelVolume();
-    int64_t const featureTotal = feature_grid.totalVoxels();
-    int64_t const outputTotal  = output_grid.totalVoxels();
+    int64_t const featureTotal = featureGrid.totalVoxels();
+    int64_t const outputTotal  = outputGrid.totalVoxels();
     bool const transposed      = direction == ConvDirection::Transposed;
-    auto const device          = output_grid.device();
+    auto const device          = outputGrid.device();
     c10::cuda::CUDAGuard deviceGuard(device);
 
     auto emptyTopology = [&](torch::Tensor offsetsHost) {
@@ -215,13 +239,13 @@ buildTopologyVbmCuda(GridBatchData const &feature_grid,
             outputTotal,
             K,
             0,
-            kernel_size,
+            kernelSize,
             stride,
             direction,
         };
     };
 
-    BatchVbm const &vbm = output_grid.vbm();
+    BatchVbm const &vbm = outputGrid.vbm();
     if (vbm.blockCount == 0)
         return emptyTopology(torch::zeros({K + 1}, optsOn<torch::kInt64>(torch::kCPU)));
     uint64_t const cudaBlocks = (vbm.blockCount + ::fvdb::_private::kVbmBlocksPerCudaBlock - 1) /
@@ -232,11 +256,11 @@ buildTopologyVbmCuda(GridBatchData const &feature_grid,
                 ") for a one-step launch");
     int64_t const numWarps = int64_t(vbm.blockCount) * (VbmCache::kBlockWidth / kWarpSize);
 
-    auto const featureAcc = feature_grid.deviceAccessor();
+    auto const featureAcc = featureGrid.deviceAccessor();
 
     // ---- Sweep 1: hits per (tap, warp) ----
     auto warpTapCounts = torch::zeros({K, numWarps}, optsOn<torch::kInt32>(device));
-    ::fvdb::launchBatchVbmKernel(output_grid,
+    ::fvdb::launchBatchVbmKernel(outputGrid,
                                  &gsdVbmTopologyKernel<false>,
                                  featureAcc,
                                  geometry,
@@ -261,7 +285,7 @@ buildTopologyVbmCuda(GridBatchData const &feature_grid,
     // ---- Sweep 2: fill gather/scatter indices ----
     auto gatherIndices  = torch::empty({totalPairs}, optsOn<torch::kInt32>(device));
     auto scatterIndices = torch::empty({totalPairs}, optsOn<torch::kInt32>(device));
-    ::fvdb::launchBatchVbmKernel(output_grid,
+    ::fvdb::launchBatchVbmKernel(outputGrid,
                                  &gsdVbmTopologyKernel<true>,
                                  featureAcc,
                                  geometry,
@@ -280,22 +304,25 @@ buildTopologyVbmCuda(GridBatchData const &feature_grid,
         outputTotal,
         K,
         totalPairs,
-        kernel_size,
+        kernelSize,
         stride,
         direction,
     };
 }
 
 // =============================================================================
-// Two-pass leaf-scan topology builder via dispatch framework (CPU, and CUDA when tests force it)
+// Two-pass topology builder with per-tap atomic counters, via the dispatch framework
 // =============================================================================
+//
+// The CPU builder. On CUDA it runs on the VBM when buildTopologyVbmCuda's count table would exceed
+// its budget, and on the leaf scan when tests and benchmarks force the baseline.
 //
 // Two sweeps over active output voxels via forEachActiveVoxel:
 //   Sweep 1: Count active pairs per kernel offset k using warp-aggregated atomic counters.
 //   Prefix sums: Compute CSR offsets via torch::cumsum.
 //   Sweep 2: Fill gather/scatter indices using atomic position assignment.
 
-struct twopass_topology_op {
+struct atomic_topology_op {
     template <typename Tag>
         requires with_type<Tag, torch::DeviceType>
     static GatherScatterDefaultTopology
@@ -304,7 +331,8 @@ struct twopass_topology_op {
        GridBatchData const &output_grid,
        nanovdb::Coord kernel_size,
        nanovdb::Coord stride,
-       ConvDirection direction) {
+       ConvDirection direction,
+       dispatch::ActiveVoxelIteration iteration) {
         ConvolutionGeometry const geometry(kernel_size, stride);
         int64_t const K = geometry.kernelVolume();
 
@@ -313,9 +341,6 @@ struct twopass_topology_op {
 
         bool const is_transposed = (direction == ConvDirection::Transposed);
         auto const device        = output_grid.device();
-
-        // Both sweeps force the leaf scan: on CUDA this builder is the baseline that tests and
-        // benchmarks compare buildTopologyVbmCuda against.
 
         // ---- Sweep 1: count pairs per offset k ----
         auto counts = torch::zeros({K}, optsOn<torch::kInt32>(device));
@@ -349,7 +374,7 @@ struct twopass_topology_op {
                     }
                 }
             },
-            dispatch::ActiveVoxelIteration::LeafScan);
+            iteration);
 
         // ---- Prefix sums (device-generic torch ops) ----
         auto offsets_dev = torch::zeros({K + 1}, optsOn<torch::kInt64>(device));
@@ -417,7 +442,7 @@ struct twopass_topology_op {
                     }
                 }
             },
-            dispatch::ActiveVoxelIteration::LeafScan);
+            iteration);
 
         return GatherScatterDefaultTopology{
             gatherIndices,
@@ -440,26 +465,34 @@ struct twopass_topology_op {
                                                                    GridBatchData const &,
                                                                    nanovdb::Coord,
                                                                    nanovdb::Coord,
-                                                                   ConvDirection)>;
+                                                                   ConvDirection,
+                                                                   dispatch::ActiveVoxelIteration)>;
 };
 
 static GatherScatterDefaultTopology
-buildTopologyTwoPass(GridBatchData const &feature_grid,
-                     GridBatchData const &output_grid,
-                     nanovdb::Coord kernel_size,
-                     nanovdb::Coord stride,
-                     ConvDirection direction) {
+buildTopology(GridBatchData const &feature_grid,
+              GridBatchData const &output_grid,
+              nanovdb::Coord kernel_size,
+              nanovdb::Coord stride,
+              ConvDirection direction) {
     checkTopologyPreconditions(feature_grid, output_grid, kernel_size, stride);
 
-    if (useVbmBuilder(output_grid))
-        return buildTopologyVbmCuda(feature_grid, output_grid, kernel_size, stride, direction);
+    auto iteration = dispatch::ActiveVoxelIteration::LeafScan;
+    if (useVbmIteration(output_grid)) {
+        int64_t const K = ConvolutionGeometry(kernel_size, stride).kernelVolume();
+        int64_t const budget =
+            gTestOverrides.vbmCountTableBudgetBytes.value_or(kVbmCountTableBudgetBytes);
+        if (vbmCountTableBytes(output_grid, K) <= budget)
+            return buildTopologyVbmCuda(feature_grid, output_grid, kernel_size, stride, direction);
+        iteration = dispatch::ActiveVoxelIteration::Vbm; // over budget: K atomic counters instead
+    }
 
     static auto const table =
-        dispatch_table_from_op<twopass_topology_op>("gather_scatter_default_twopass_topology");
+        dispatch_table_from_op<atomic_topology_op>("gather_scatter_default_atomic_topology");
 
     auto const dev = feature_grid.device().type();
     return table.select(dispatch_set{dev})(
-        feature_grid, output_grid, kernel_size, stride, direction);
+        feature_grid, output_grid, kernel_size, stride, direction, iteration);
 }
 
 // =============================================================================
@@ -471,8 +504,7 @@ gatherScatterDefaultSparseConvTopology(GridBatchData const &feature_grid,
                                        GridBatchData const &output_grid,
                                        nanovdb::Coord kernel_size,
                                        nanovdb::Coord stride) {
-    return buildTopologyTwoPass(
-        feature_grid, output_grid, kernel_size, stride, ConvDirection::Forward);
+    return buildTopology(feature_grid, output_grid, kernel_size, stride, ConvDirection::Forward);
 }
 
 GatherScatterDefaultTopology
@@ -480,8 +512,7 @@ gatherScatterDefaultSparseConvTransposeTopology(GridBatchData const &feature_gri
                                                 GridBatchData const &output_grid,
                                                 nanovdb::Coord kernel_size,
                                                 nanovdb::Coord stride) {
-    return buildTopologyTwoPass(
-        feature_grid, output_grid, kernel_size, stride, ConvDirection::Transposed);
+    return buildTopology(feature_grid, output_grid, kernel_size, stride, ConvDirection::Transposed);
 }
 
 void

@@ -103,7 +103,8 @@ void validateGatherScatterDefaultTopology(GridBatchData const &fine_grid,
                                           GatherScatterDefaultTopology const &topology);
 
 /// @brief Build a compacted forward topology by two-pass counting: on CUDA, atomic-free
-/// (per-warp tap counts and a scan; each tap's pairs in output voxel order); on CPU, with atomics.
+/// (per-warp tap counts and a scan; each tap's pairs in output voxel order) unless that count
+/// table would exceed its memory budget; otherwise, and on CPU, with per-tap atomic counters.
 /// @param feature_grid  Grid batch containing the input feature voxels.
 /// @param output_grid   Grid batch containing the output voxels.
 /// @param kernel_size   Spatial kernel dimensions [k0, k1, k2].
@@ -116,7 +117,8 @@ gatherScatterDefaultSparseConvTopology(GridBatchData const &feature_grid,
                                        nanovdb::Coord stride);
 
 /// @brief Build a compacted transposed topology by two-pass counting: on CUDA, atomic-free
-/// (per-warp tap counts and a scan; each tap's pairs in output voxel order); on CPU, with atomics.
+/// (per-warp tap counts and a scan; each tap's pairs in output voxel order) unless that count
+/// table would exceed its memory budget; otherwise, and on CPU, with per-tap atomic counters.
 /// @param feature_grid  Grid batch containing the input feature voxels.
 /// @param output_grid   Grid batch containing the output voxels.
 /// @param kernel_size   Spatial kernel dimensions [k0, k1, k2].
@@ -174,9 +176,13 @@ gatherScatterDefaultSparseConvTransposeBackward(torch::Tensor grad_output,
 /// can reach every code path. Unset fields leave the heuristics in charge. For tests and
 /// benchmarks only.
 struct GatherScatterDefaultTestOverrides {
-    /// Build the topology with the VoxelBlockManager builder (CUDA only; the default there)
-    /// instead of the two-pass leaf scan.
+    /// Walk the topology build's output voxels through the VoxelBlockManager (CUDA only; the
+    /// default there) instead of the leaf scan.
     std::optional<bool> vbmIteration;
+    /// Largest per-warp count table, in bytes, the VoxelBlockManager builder may allocate; above
+    /// it the build uses the two-pass builder on the VBM (per-tap atomic counters). 0 forces that
+    /// fallback for any non-empty output grid.
+    std::optional<int64_t> vbmCountTableBudgetBytes;
 };
 void setGatherScatterDefaultTestOverrides(GatherScatterDefaultTestOverrides const &overrides);
 

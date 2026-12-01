@@ -1852,7 +1852,8 @@ INSTANTIATE_TEST_SUITE_P(KernelSizes, GatherScatterDefaultKernelSizeTest,
 // On CUDA the topology build can walk the output grid's active voxels through
 // the VoxelBlockManager or through the leaf scan. Both must give the same
 // relation as the CPU build. Pair order within a tap comes from atomics on the
-// leaf scan and CPU paths, so topologies are compared as sorted pairs per tap.
+// leaf scan, CPU and over-budget paths, so topologies are compared as sorted
+// pairs per tap.
 // The VBM builder places pairs without atomics: within each tap they follow the
 // output voxel order, identically on every run.
 
@@ -1862,6 +1863,9 @@ namespace {
 struct GatherScatterOverrideGuard {
     explicit GatherScatterOverrideGuard(bool vbm) {
         ops::setGatherScatterDefaultTestOverrides({.vbmIteration = vbm});
+    }
+    explicit GatherScatterOverrideGuard(ops::GatherScatterDefaultTestOverrides const &overrides) {
+        ops::setGatherScatterDefaultTestOverrides(overrides);
     }
     ~GatherScatterOverrideGuard() { ops::setGatherScatterDefaultTestOverrides({}); }
 };
@@ -1986,6 +1990,13 @@ TEST(GatherScatterDefaultTopology, VbmIterationMatchesLeafScanAndCpu) {
 
         expectSameTopology(vbmTopo, scanTopo, what + " VBM vs leaf scan");
         expectSameTopology(vbmTopo, cpuTopo, what + " VBM vs CPU");
+
+        // Over the count-table budget, the build falls back to per-tap atomics on the VBM.
+        auto const fallbackTopo = [&] {
+            GatherScatterOverrideGuard guard({.vbmIteration = true, .vbmCountTableBudgetBytes = 0});
+            return build(*base.second, *gpuOut);
+        }();
+        expectSameTopology(fallbackTopo, cpuTopo, what + " VBM over budget vs CPU");
 
         // The VBM builder's order: output voxel order within each tap, the same on every run.
         auto const again = buildGpu(true);
