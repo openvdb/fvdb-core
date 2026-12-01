@@ -184,7 +184,9 @@ class TestVbmIterationOps(unittest.TestCase):
         coords = _batches()[name]
         grid = _build(coords, "cuda", voxel_size=[0.5, 0.25, 2.0], origin=[1.0, -3.0, 0.5])
         cpu_grid = _build(coords, "cpu", voxel_size=[0.5, 0.25, 2.0], origin=[1.0, -3.0, 0.5])
-        members = _members(grid)
+        # Expected values come from the CPU grid (same canonical voxel order): reading the CUDA
+        # grid's ijk here would build its VBMs and make the first edge_network call warm.
+        members = [m.to(grid.device) for m in _members(cpu_grid)]
         for attempt in ("cold", "warm"):
             verts, edges = fvdb.functional.edge_network_batch(grid, return_voxel_coordinates=True)
             msg = f"{name} ({attempt} VBM)"
