@@ -21,7 +21,7 @@ CPMAddPackage(
     NAME NanoVDB
     VERSION 32.11
     GITHUB_REPOSITORY swahtz/openvdb
-    GIT_TAG ccf3b986ffaabdcd96527111134833e03120f899
+    GIT_TAG 8b892cc442b53be5ac48e56381a42129356ccfae
     SOURCE_SUBDIR nanovdb/nanovdb
     EXCLUDE_FROM_ALL YES
     OPTIONS
