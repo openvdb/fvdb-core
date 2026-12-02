@@ -156,8 +156,8 @@ adopts NanoVDB's unified buffers for multi-GPU grid storage.
   `dual_contour_batch`): a CUDA dual-contouring mesher that places one vertex per surface cell by minimizing a
   quadratic error function, which keeps sharp features. It meshes a narrow-band SDF, such as the output of
   `rebuild_narrow_band`, into `(vertices, faces, normals)` jagged over the batch, and meshes the whole batch together.
-  Normals are in world space, so they stay correct for anisotropic voxels. Optional cluster-collapse decimation is set
-  with `reduce` and `adaptivity` (#670).
+  Its isovalue argument is `level`, as in `marching_cubes`. Normals are in world space, so they stay correct for
+  anisotropic voxels. Optional cluster-collapse decimation is set with `reduce` and `adaptivity` (#670, #874).
 - Fixed `reinitialize_sdf` eroding features one to three voxels thick a little more with every redistancing
   sweep. The Godunov solve had no steady state there; interface cells now take a Russo-Smereka subcell update
   that anchors the zero crossing where the input placed it. The distance estimate uses the central-difference

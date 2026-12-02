@@ -1004,7 +1004,7 @@ def marching_cubes(
 def dual_contour(
     grid: GridBatchData,
     field: JaggedTensor,
-    iso: float,
+    level: float,
     reduce: int,
     adaptivity: float,
 ) -> tuple[JaggedTensor, JaggedTensor, JaggedTensor]: ...

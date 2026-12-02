@@ -18,10 +18,10 @@ namespace ops {
 /// @brief Dual-contour (DC + QEF) mesh an OnIndex grid carrying a narrow-band signed distance
 /// field.
 ///
-/// For each cube cell whose 8 corners are all active and whose corner signs straddle @p iso, places
-/// one vertex by minimising a quadratic error function built from the 12 edge zero-crossings and
-/// their interpolated SDF-gradient normals (regularised toward the crossing centroid, clamped to
-/// the cell). One quad per bipolar minimal grid edge joins the 4 surrounding cells; quads are
+/// For each cube cell whose 8 corners are all active and whose corner signs straddle @p level,
+/// places one vertex by minimising a quadratic error function built from the 12 edge zero-crossings
+/// and their interpolated SDF-gradient normals (regularised toward the crossing centroid, clamped
+/// to the cell). One quad per bipolar minimal grid edge joins the 4 surrounding cells; quads are
 /// triangulated and oriented outward by the SDF gradient. Optional cluster-collapse decimation
 /// (@p reduce / @p adaptivity) contracts the connectivity onto fewer vertices.
 /// Requires a >= ~3-voxel band for a watertight result.
@@ -46,7 +46,7 @@ namespace ops {
 /// @param field       Per-voxel signed field: a floating-point JaggedTensor of shape [B, -1]
 ///                    (jdata (N,) or (N, 1)), finite as float32, whose offsets match the grid's
 ///                    voxel offsets.
-/// @param iso         Isovalue of the surface to extract; must be finite as a float32.
+/// @param level       Isovalue of the surface to extract; must be finite as a float32.
 /// @param reduce      Uniform F x F x F cluster-collapse decimation block size. reduce=1 is full
 ///                    resolution only when adaptivity==0; when adaptivity>0 it instead sets the
 ///                    coarse-block size for the adaptive collapse (defaulting to 8 when reduce==1).
@@ -60,7 +60,7 @@ namespace ops {
 ///         normalized SDF gradient at each vertex.
 std::tuple<JaggedTensor, JaggedTensor, JaggedTensor> dualContour(const GridBatchData &batchHdl,
                                                                  const JaggedTensor &field,
-                                                                 double iso,
+                                                                 double level,
                                                                  int reduce,
                                                                  double adaptivity);
 

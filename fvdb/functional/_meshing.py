@@ -87,7 +87,7 @@ def marching_cubes_single(
 def dual_contour_batch(
     grid: GridBatch,
     field: JaggedTensor,
-    iso: float = 0.0,
+    level: float = 0.0,
     reduce: int = 1,
     adaptivity: float = 0.0,
 ) -> tuple[JaggedTensor, JaggedTensor, JaggedTensor]:
@@ -103,7 +103,7 @@ def dual_contour_batch(
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
         field (JaggedTensor): Per-voxel signed distance values, finite as float32 and jagged like the grid's voxels (one value per voxel).
-        iso (float): Isovalue at which to extract the surface; must be finite as a float32 value. Default ``0.0``.
+        level (float): Isovalue at which to extract the surface; must be finite as a float32 value. Default ``0.0``.
         reduce (int): Uniform ``F x F x F`` cluster-collapse decimation block size. ``reduce=1`` is full detail only when ``adaptivity == 0``; when ``adaptivity > 0`` it instead sets the coarse-block size for the adaptive collapse (default ``8`` when ``reduce == 1``). Must be ``>= 1``.
         adaptivity (float): Curvature-adaptive decimation in ``[0, 1.5]`` (``0`` = off; values outside the range raise). When ``> 0``, flat blocks are collapsed while features keep full detail, so the mesh is simplified even at ``reduce=1``.
 
@@ -115,14 +115,14 @@ def dual_contour_batch(
     .. seealso:: :func:`dual_contour_single`, :func:`marching_cubes_batch`
     """
     grid_data = grid.data
-    result = _fvdb_cpp.dual_contour(grid_data, field._impl, iso, reduce, adaptivity)
+    result = _fvdb_cpp.dual_contour(grid_data, field._impl, level, reduce, adaptivity)
     return JaggedTensor(impl=result[0]), JaggedTensor(impl=result[1]), JaggedTensor(impl=result[2])
 
 
 def dual_contour_single(
     grid: Grid,
     field: torch.Tensor,
-    iso: float = 0.0,
+    level: float = 0.0,
     reduce: int = 1,
     adaptivity: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -134,7 +134,7 @@ def dual_contour_single(
     Args:
         grid (Grid): The single grid defining the sparse topology.
         field (torch.Tensor): Per-voxel signed distance values, finite as float32, shape ``(num_voxels,)`` or ``(num_voxels, 1)``.
-        iso (float): Isovalue at which to extract the surface; must be finite as a float32 value. Default ``0.0``.
+        level (float): Isovalue at which to extract the surface; must be finite as a float32 value. Default ``0.0``.
         reduce (int): Uniform ``F x F x F`` cluster-collapse decimation block size. ``reduce=1`` is full detail only when ``adaptivity == 0``; when ``adaptivity > 0`` it instead sets the coarse-block size for the adaptive collapse (default ``8`` when ``reduce == 1``). Must be ``>= 1``.
         adaptivity (float): Curvature-adaptive decimation in ``[0, 1.5]`` (``0`` = off; values outside the range raise). When ``> 0``, flat blocks are collapsed while features keep full detail, so the mesh is simplified even at ``reduce=1``.
 
@@ -147,7 +147,7 @@ def dual_contour_single(
     """
     grid_data = grid.data
     field_jt = JaggedTensor(field)
-    result = _fvdb_cpp.dual_contour(grid_data, field_jt._impl, iso, reduce, adaptivity)
+    result = _fvdb_cpp.dual_contour(grid_data, field_jt._impl, level, reduce, adaptivity)
     return result[0].jdata, result[1].jdata, result[2].jdata
 
 
