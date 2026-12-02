@@ -58,7 +58,7 @@ dependencies:
   - python=3.12
   # The build string labels this metapackage only. cuda-version selects the
   # CUDA build of pytorch itself.
-  - pytorch-gpu=2.14.1=cuda134*
+  - pytorch-gpu=2.15.0=cuda134*
   - rich
   - ruff=0.15.7
   - sam2

@@ -9,8 +9,8 @@
 # commit rather than one per workflow.
 #
 #   approve -> conda  (tests.yml)
-#           -> cu130  (cu130.yml)
 #           -> cu132  (cu132.yml)
+#           -> cu134  (cu134.yml)
 #
 # The called workflows start and stop their EC2 runners in the ci-aws
 # environment, with the runner role (aws.runner_role in versions.json). That
@@ -84,16 +84,6 @@ jobs:
     uses: ./.github/workflows/tests.yml
     secrets: inherit # zizmor: ignore[secrets-inherit] the runner App key reaches the runner jobs this way; see start-ec2-runner.yml
 
-  cu130:
-    name: pip CUDA 13.0
-    needs: approve
-    permissions:
-      contents: read # checkout
-      pull-requests: read # dorny/paths-filter in check-changes.yml
-      id-token: write # AWS OIDC in the runner lifecycle jobs
-    uses: ./.github/workflows/cu130.yml
-    secrets: inherit # zizmor: ignore[secrets-inherit] the runner App key reaches the runner jobs this way; see start-ec2-runner.yml
-
   cu132:
     name: pip CUDA 13.2
     needs: approve
@@ -102,4 +92,14 @@ jobs:
       pull-requests: read # dorny/paths-filter in check-changes.yml
       id-token: write # AWS OIDC in the runner lifecycle jobs
     uses: ./.github/workflows/cu132.yml
+    secrets: inherit # zizmor: ignore[secrets-inherit] the runner App key reaches the runner jobs this way; see start-ec2-runner.yml
+
+  cu134:
+    name: pip CUDA 13.4
+    needs: approve
+    permissions:
+      contents: read # checkout
+      pull-requests: read # dorny/paths-filter in check-changes.yml
+      id-token: write # AWS OIDC in the runner lifecycle jobs
+    uses: ./.github/workflows/cu134.yml
     secrets: inherit # zizmor: ignore[secrets-inherit] the runner App key reaches the runner jobs this way; see start-ec2-runner.yml

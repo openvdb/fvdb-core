@@ -3,9 +3,11 @@ fVDB Version History
 
 ## Version 0.7.0 - In Development
 
-- **PyTorch 2.14** fVDB updated to build, test and publish with PyTorch 2.14, CUDA 13.0/13.2 and Python 3.10-3.15
-  support. The conda development and test environments move to CUDA 13.4, the CUDA build conda-forge publishes
-  PyTorch 2.14 for.
+- **PyTorch 2.15** fVDB updated to build, test and publish with PyTorch 2.15, CUDA 13.2/13.4 and Python 3.11-3.15
+  support. The conda development and test environments use CUDA 13.4, one of the two CUDA builds conda-forge
+  publishes PyTorch 2.15 for.
+- **Breaking:** Python 3.10 and CUDA 13.0 are no longer supported, following PyTorch 2.15. The weekly compatibility
+  test now runs the oldest PyTorch with CUDA 13.2 wheels, PyTorch 2.12, in place of PyTorch 2.9 with CUDA 13.0.
 - **Breaking (C++):** Removed the deprecated `TorchDeviceBuffer` and `TorchStorageResource`. PrivateUse1
   (multi-GPU) grid storage now lives in a new `UnifiedGridBuffer` over `TorchUnifiedResource`, which
   NanoVDB 14.0's `DistributedPointsToGrid` requires as its output buffer. `GridStorage` holds it as a third

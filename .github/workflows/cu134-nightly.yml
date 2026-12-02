@@ -1,4 +1,4 @@
-name: fVDB Nightly Build and Tests -- CUDA 13.0.2
+name: fVDB Nightly Build and Tests -- CUDA 13.4.3
 
 on:
 #   schedule:
@@ -23,7 +23,7 @@ jobs:
     runs-on:
       - self-hosted
     container:
-      image: nvidia/cuda:${{ needs.versions.outputs.cuda-130-patch }}-cudnn-devel-${{ needs.versions.outputs.docker-os-ubuntu }}
+      image: nvidia/cuda:${{ needs.versions.outputs.cuda-134-patch }}-cudnn-devel-${{ needs.versions.outputs.docker-os-ubuntu }}
       env:
         PYTHONPATH: ""
         CPM_SOURCE_CACHE: "/__w/cpm_cache"
@@ -142,7 +142,7 @@ jobs:
         run: |
           uv venv
           echo "torch==${NEEDS_VERSIONS_OUTPUTS_TORCH_FULL_VERSION}" > "${RUNNER_TEMP}/torch-constraints.txt"
-          uv pip install --no-cache-dir -c "${RUNNER_TEMP}/torch-constraints.txt" -r fvdb/env/build_requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130
+          uv pip install --no-cache-dir -c "${RUNNER_TEMP}/torch-constraints.txt" -r fvdb/env/build_requirements.txt --extra-index-url https://download.pytorch.org/whl/cu134
         env:
           NEEDS_VERSIONS_OUTPUTS_TORCH_FULL_VERSION: ${{ needs.versions.outputs.torch-full-version }}
 
@@ -187,7 +187,7 @@ jobs:
     runs-on:
       - self-hosted
     container:
-      image: nvidia/cuda:${{ needs.versions.outputs.cuda-130-patch }}-cudnn-devel-${{ needs.versions.outputs.docker-os-ubuntu }}
+      image: nvidia/cuda:${{ needs.versions.outputs.cuda-134-patch }}-cudnn-devel-${{ needs.versions.outputs.docker-os-ubuntu }}
       env:
         PYTHONPATH: ""
       options: --rm
@@ -285,7 +285,7 @@ jobs:
         run: |
           uv venv
           echo "torch==${NEEDS_VERSIONS_OUTPUTS_TORCH_FULL_VERSION}" > "${RUNNER_TEMP}/torch-constraints.txt"
-          uv pip install --no-cache-dir -c "${RUNNER_TEMP}/torch-constraints.txt" -r fvdb/env/test_requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130
+          uv pip install --no-cache-dir -c "${RUNNER_TEMP}/torch-constraints.txt" -r fvdb/env/test_requirements.txt --extra-index-url https://download.pytorch.org/whl/cu134
         env:
           NEEDS_VERSIONS_OUTPUTS_TORCH_FULL_VERSION: ${{ needs.versions.outputs.torch-full-version }}
 

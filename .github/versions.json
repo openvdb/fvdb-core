@@ -1,29 +1,29 @@
 {
   "cuda": {
     "versions": {
-      "13.0": { "patch": "13.0.2" },
-      "13.2": { "patch": "13.2.1" }
+      "13.2": { "patch": "13.2.1" },
+      "13.4": { "patch": "13.4.3" }
     },
-    "default": "13.0",
+    "default": "13.2",
     "conda_override": "13.4",
     "arch_list_pr": "8.6+PTX",
     "arch_list_publish": "7.5;8.0;8.6;9.0;10.0;12.0+PTX"
   },
   "python": {
-    "matrix": ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
+    "matrix": ["3.11", "3.12", "3.13", "3.14", "3.15"],
     "default": "3.12"
   },
   "torch": {
-    "version": "2.14",
-    "full_version": "2.14.1"
+    "version": "2.15",
+    "full_version": "2.15.0"
   },
   "weekly_compat": {
     "comment": "Hand-maintained pins exercised by the weekly-compat workflow per the compatibility policy in docs/installation.rst: cuda must equal the lowest key in cuda.versions (enforced by load-versions.yml), and torch is the oldest PyTorch release that publishes wheels for that CUDA version (check download.pytorch.org/whl/<cuda-tag> when bumping cuda.versions).",
     "torch": {
-      "version": "2.9",
-      "full_version": "2.9.1"
+      "version": "2.12",
+      "full_version": "2.12.1"
     },
-    "cuda": "13.0"
+    "cuda": "13.2"
   },
   "gcc": {
     "toolset": "14",
@@ -53,12 +53,12 @@
     "cloudfront_distribution_domain": "d36m13axqqhiit.cloudfront.net"
   },
   "publish_matrix": {
-    "python-version": ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
-    "torch-version": ["2.14"],
-    "cuda-version": ["13.0", "13.2"],
+    "python-version": ["3.11", "3.12", "3.13", "3.14", "3.15"],
+    "torch-version": ["2.15"],
+    "cuda-version": ["13.2", "13.4"],
     "include": [
-      { "cuda-version": "13.0", "cuda-image-tag": "13.0.2" },
-      { "cuda-version": "13.2", "cuda-image-tag": "13.2.1" }
+      { "cuda-version": "13.2", "cuda-image-tag": "13.2.1" },
+      { "cuda-version": "13.4", "cuda-image-tag": "13.4.3" }
     ]
   },
   "auditwheel_excludes": [

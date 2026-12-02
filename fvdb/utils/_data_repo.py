@@ -149,9 +149,9 @@ def _extract_snapshot(archive_path: Path, dest_path: Path, sha: str) -> None:
         try:
             tar.extractall(dest_path, filter="data")
         except TypeError:
-            # The 'filter' argument only exists from Python 3.10.12 / 3.11.4 onwards, and this
-            # project supports >=3.10, so this path is reachable. Validate the members by hand
-            # rather than extracting unchecked.
+            # The 'filter' argument only exists from Python 3.11.4 onwards, and this project
+            # supports >=3.11, so this path is reachable. Validate the members by hand rather
+            # than extracting unchecked.
             tar.extractall(dest_path, members=_checked_members(tar, dest_path))  # nosec B202
 
     extracted = [child for child in dest_path.iterdir() if child.is_dir()]

@@ -36,10 +36,10 @@ on:
         value: ${{ jobs.load.outputs.compat-cuda-patch }}
       cuda-default:
         value: ${{ jobs.load.outputs.cuda-default }}
-      cuda-130-patch:
-        value: ${{ jobs.load.outputs.cuda-130-patch }}
       cuda-132-patch:
         value: ${{ jobs.load.outputs.cuda-132-patch }}
+      cuda-134-patch:
+        value: ${{ jobs.load.outputs.cuda-134-patch }}
       cuda-conda-override:
         value: ${{ jobs.load.outputs.cuda-conda-override }}
       cuda-arch-pr:
@@ -101,8 +101,8 @@ jobs:
       compat-cuda-tag: ${{ steps.parse.outputs.compat-cuda-tag }}
       compat-cuda-patch: ${{ steps.parse.outputs.compat-cuda-patch }}
       cuda-default: ${{ steps.parse.outputs.cuda-default }}
-      cuda-130-patch: ${{ steps.parse.outputs.cuda-130-patch }}
       cuda-132-patch: ${{ steps.parse.outputs.cuda-132-patch }}
+      cuda-134-patch: ${{ steps.parse.outputs.cuda-134-patch }}
       cuda-conda-override: ${{ steps.parse.outputs.cuda-conda-override }}
       cuda-arch-pr: ${{ steps.parse.outputs.cuda-arch-pr }}
       cuda-arch-publish: ${{ steps.parse.outputs.cuda-arch-publish }}
@@ -158,8 +158,8 @@ jobs:
             echo "compat-cuda-tag=cu$(jq -r '.weekly_compat.cuda' $CFG | tr -d '.')"
             echo "compat-cuda-patch=$(jq -r '(.weekly_compat.cuda // empty) as $c | .cuda.versions[$c].patch // empty' $CFG)"
             echo "cuda-default=$(jq -r '.cuda.default' $CFG)"
-            echo "cuda-130-patch=$(jq -r '.cuda.versions["13.0"].patch' $CFG)"
             echo "cuda-132-patch=$(jq -r '.cuda.versions["13.2"].patch' $CFG)"
+            echo "cuda-134-patch=$(jq -r '.cuda.versions["13.4"].patch' $CFG)"
             echo "cuda-conda-override=$(jq -r '.cuda.conda_override' $CFG)"
             echo "cuda-arch-pr=$(jq -r '.cuda.arch_list_pr' $CFG)"
             echo "cuda-arch-publish=$(jq -r '.cuda.arch_list_publish' $CFG)"
