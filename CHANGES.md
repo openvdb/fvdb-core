@@ -6,8 +6,8 @@ fVDB Version History
 *77 commits, 301 files changed, 4 contributors.*
 
 This release moves most of fVDB's grid operations onto the two GPU building blocks from our NanoVDB paper,
-["Dynamic GPU Voxel Grids and Voxel-sequential Processing in NanoVDB"](https://arxiv.org/abs/2611.08665): the
-batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential iteration.
+["Dynamic GPU Voxel Grids and Voxel-sequential Processing in NanoVDB"](https://arxiv.org/abs/2611.08665), which
+was published at SIGGRAPH Asia 2026 and received a Best Paper award: the batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential iteration.
 Nearly every CUDA operation that derives new topology from existing grids now runs on `TopologyBuilder` and builds a
 whole batch at once, up to 14x faster at batch size 64. Per-voxel stencil and kernel-map work runs on the
 `VoxelBlockManager`, so its cost scales with active voxels rather than leaf slots, making iteration up to 3.4x faster
@@ -112,8 +112,10 @@ workload-specific and not cumulative.
   kernel. PR benchmarks on RTX PRO 6000 Blackwell reported roughly 1.9x faster construction for 256 identical
   grids (#778).
 - Batched CUDA topology passes now run on NanoVDB's batch-capable `TopologyBuilder`, which replaces the sort-based
-  engine from 0.6.0 and produces bit-identical refine, coarsen, and dilate topology. Each pass is split into chunks
-  of at most `FVDB_TOPOLOGY_MAX_TILES` root tiles (default 64), which caps the builder's scratch near 1.1 GiB (#835).
+  engine from 0.6.0 and produces bit-identical refine, coarsen, and dilate topology. Large grids benefit most:
+  dilating a batch of four 512^3 shells is 10x faster and needs 4x less peak memory (325 to 80 MiB). Each pass is
+  split into chunks of at most `FVDB_TOPOLOGY_MAX_TILES` root tiles (default 64), which caps the builder's scratch
+  near 1.1 GiB (#835).
 - On CUDA, these operations build the whole batch in batched topology passes instead of one grid at a time,
   with no per-grid host syncs or storage merge:
   - `dilated_grid` (#777)
