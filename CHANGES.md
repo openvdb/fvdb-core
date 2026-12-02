@@ -7,7 +7,7 @@ fVDB Version History
 
 This release moves most of fVDB's grid operations onto the two GPU building blocks from our NanoVDB paper,
 ["Dynamic GPU Voxel Grids and Voxel-sequential Processing in NanoVDB"](https://arxiv.org/abs/2611.08665), which
-was published at SIGGRAPH Asia 2026 (and garnering a Best Paper Award): the batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential iteration.
+was published at SIGGRAPH Asia 2026 and garnered a Best Paper Award: the batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential iteration.
 Nearly every CUDA operation that derives new topology from existing grids now runs on `TopologyBuilder` and builds a
 whole batch at once, up to 14x faster at batch size 64. Per-voxel stencil and kernel-map work runs on the
 `VoxelBlockManager`, so its cost scales with active voxels rather than leaf slots, making iteration up to 3.4x faster
@@ -17,7 +17,7 @@ Sparse convolution gets faster kernel-map builds (gather-scatter builds are up t
 2.3-4.8x faster on sparse grids) and a new opt-in `masked_igemm` backend that is 1.5-19x faster than gather-scatter.
 Batched `reinitialize_sdf` is up to 45x faster and uses a third of the scratch memory. The release also publishes the
 low-level Gaussian splatting kernels in `fvdb.functional`, adds `dual_contour` and `laplacian_smooth`, reduces
-multi-GPU rendering memory, supports empty jagged structures, moves to PyTorch 2.14, and adopts NanoVDB's unified
+multi-GPU rendering memory, fixes empty jagged structures, moves to PyTorch 2.14, and adopts NanoVDB's unified
 buffers for multi-GPU grid storage.
 
 Performance figures are PR-reported measurements against each change's pre-change baseline; they are
@@ -57,6 +57,11 @@ workload-specific and not cumulative.
 
 - **PyTorch 2.14:** fVDB builds, tests, and publishes wheels for PyTorch 2.14 with CUDA 13.0/13.2 and Python
   3.10-3.15. Conda development and test environments use CUDA 13.4 to match conda-forge's PyTorch build (#818).
+- **NanoVDB 32.11:** Updated NanoVDB from 32.9.2 to 32.11.0, the version in OpenVDB 14.0, and build against
+  NanoVDB's exported `NanoVDB::nanovdb` CMake target. With `CPM_USE_LOCAL_PACKAGES=ON`, an installed NanoVDB with
+  the same major version is used instead of fetching one. NanoVDB now vendors Blosc, so fVDB no longer fetches its
+  own. NanoVDB requires CCCL 3.2 or newer: builds use the CUDA toolkit's CCCL on CUDA 13.2 and later, and fetch
+  CCCL 3.4.2 on CUDA 13.0 (#834, #837, #880).
 - Build all Python wheels from a single libfvdb build per CUDA version, test published wheels against pip PyTorch,
   and fix Python 3.15 nightly builds and NVIDIA Vulkan setup in GPU CI. Nightly wheels publish at 10:00 UTC
   (#813, #824, #825, #827, #829).
@@ -150,8 +155,7 @@ workload-specific and not cumulative.
   `isDevice()` and exposes `unifiedHandle()`. Calling `deviceHandle()` throws. Use `deviceBytes()` and `deviceGridAt()`
   for code shared with CUDA. `TorchDeviceResource` and `GridStorage::deviceProto` accept CUDA devices only
   (#845).
-- Updated the NanoVDB pin and switched to its exported CMake target. Grid metadata can now be freed in a
-  forked child without entering a CUDA device guard (#815, #834, #837, #880).
+- Grid metadata can now be freed in a forked child process without entering a CUDA device guard (#815).
 
 ### SDF & Meshing
 
