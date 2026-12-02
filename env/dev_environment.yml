@@ -3,7 +3,7 @@ channels:
   - conda-forge
   - nodefaults
 dependencies:
-  - blas=*=mkl
+  - libblas=*=*mkl
   - boto3
   - ca-certificates
   - ccache
