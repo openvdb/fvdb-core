@@ -481,7 +481,7 @@ bind_grid_batch_ops(py::module &m) {
           &ops::dualContour,
           py::arg("grid"),
           py::arg("field"),
-          py::arg("iso"),
+          py::arg("level"),
           py::arg("reduce"),
           py::arg("adaptivity"));
 

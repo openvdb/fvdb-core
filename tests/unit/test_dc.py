@@ -55,12 +55,12 @@ class DualContourTests(unittest.TestCase):
         pruned grid) both produce non-empty meshes."""
         # reinitialize_sdf keeps topology; the dense cube has a thick band -> DC meshes it
         phi_re = self.grid.reinitialize_sdf(self.analytic.clamp(-self.bw, self.bw), band=self.band)
-        v, f, _ = self.grid.dual_contour(phi_re, iso=0.0)
+        v, f, _ = self.grid.dual_contour(phi_re, level=0.0)
         self.assertGreater(v.shape[0], 0)
         self.assertGreater(f.shape[0], 0)
         # rebuild the narrow band with padding then DC
         g2, phi2 = self.grid.rebuild_narrow_band(self.analytic.clamp(-self.bw, self.bw), band=self.band, pad=True)
-        v2, f2, _ = g2.dual_contour(phi2, iso=0.0)
+        v2, f2, _ = g2.dual_contour(phi2, level=0.0)
         self.assertGreater(v2.shape[0], 0)
         self.assertGreater(f2.shape[0], 0)
 
@@ -68,7 +68,7 @@ class DualContourTests(unittest.TestCase):
         """Dual contouring traces the same isosurface as marching cubes: the two meshes' bounding
         boxes agree to within a voxel or two. A cross-implementation sanity check -- the precise
         surface location is pinned analytically by the planar and sphere-radius tests."""
-        v_dc, _, _ = self.mesh_grid.dual_contour(self.phi, iso=0.0)
+        v_dc, _, _ = self.mesh_grid.dual_contour(self.phi, level=0.0)
         v_mc, _, _ = self.mesh_grid.marching_cubes(self.phi, level=0.0)
         # different algorithms, but both trace the same isosurface -> same bounding box (within a voxel)
         self.assertTrue(torch.allclose(v_dc.amin(0), v_mc.amin(0), atol=2 * self.vx))
@@ -86,12 +86,12 @@ class DualContourTests(unittest.TestCase):
         )
         analytic = (gb.ijk.jdata.float() * vx).norm(dim=1) - self.R
         gb2, phi_b = gb.rebuild_narrow_band(gb.jagged_like(analytic.clamp(-self.bw, self.bw)), band=self.band)
-        vb, fb, _ = gb2.dual_contour(phi_b, iso=0.0)
+        vb, fb, _ = gb2.dual_contour(phi_b, level=0.0)
         for i, half in enumerate([12, 10]):
             single = fvdb.Grid.from_points(self._cube_points(vx, half), voxel_size=vx)
             a = (single.ijk.float() * vx).norm(dim=1) - self.R
             g2, phi_s = single.rebuild_narrow_band(a.clamp(-self.bw, self.bw), band=self.band)
-            vs, fs, _ = g2.dual_contour(phi_s, iso=0.0)
+            vs, fs, _ = g2.dual_contour(phi_s, level=0.0)
             # vertex order is deterministic (stable surface-cell compaction); positions match
             self.assertEqual(vb[i].jdata.shape[0], vs.shape[0])
             self.assertEqual(fb[i].jdata.shape[0], fs.shape[0])
@@ -103,14 +103,14 @@ class DualContourTests(unittest.TestCase):
         in-range) vertices than full detail, and curvature-adaptive ``adaptivity=0.5`` yields a
         non-empty mesh with no more vertices than full detail. The decimated paths use double
         atomics, so these are count/validity bounds rather than exact-equality checks."""
-        v0, _, _ = self.mesh_grid.dual_contour(self.phi, iso=0.0)
+        v0, _, _ = self.mesh_grid.dual_contour(self.phi, level=0.0)
         # uniform reduce collapses ~F^2 fewer vertices
-        vr, fr, _ = self.mesh_grid.dual_contour(self.phi, iso=0.0, reduce=4)
+        vr, fr, _ = self.mesh_grid.dual_contour(self.phi, level=0.0, reduce=4)
         self.assertGreater(vr.shape[0], 0)
         self.assertLess(vr.shape[0], v0.shape[0])
         self.assertLess(int(fr.max()), vr.shape[0])
         # curvature-adaptive: non-empty, no more verts than full detail
-        va, fa, _ = self.mesh_grid.dual_contour(self.phi, iso=0.0, adaptivity=0.5)
+        va, fa, _ = self.mesh_grid.dual_contour(self.phi, level=0.0, adaptivity=0.5)
         self.assertGreater(va.shape[0], 0)
         self.assertLessEqual(va.shape[0], v0.shape[0])
         self.assertLess(int(fa.max()), va.shape[0])
@@ -120,7 +120,7 @@ class DualContourTests(unittest.TestCase):
         empty but correctly shaped ``(0, 3)`` vertices, faces, and normals rather than erroring."""
         # an all-positive field has no sign crossing -> no surface cells -> empty mesh
         field = torch.full((self.grid.num_voxels,), self.bw, device=self.device)
-        v, f, n = self.grid.dual_contour(field, iso=0.0)
+        v, f, n = self.grid.dual_contour(field, level=0.0)
         self.assertEqual(v.shape[0], 0)
         self.assertEqual(f.shape[0], 0)
         self.assertEqual(tuple(v.shape), (0, 3))
@@ -129,11 +129,11 @@ class DualContourTests(unittest.TestCase):
 
     def test_dc_planar_sdf_is_exact(self):
         """A planar (linear) SDF is the one input with an exact analytic output: QEF reproduces a
-        plane exactly, so each interior vertex must lie on the plane ``n.x = d + iso`` and carry the
+        plane exactly, so each interior vertex must lie on the plane ``n.x = d + level`` and carry the
         plane normal ``n``, to float precision. The field is the unclamped exact plane SDF (so
         gradients are exact in the interior); vertices near the open mesh boundary are excluded since
         there the central-difference gradient falls back to the centre value (the surface SDF has no
-        neighbour outside the finite grid). Covers axis-aligned and tilted planes plus a nonzero iso
+        neighbour outside the finite grid). Covers axis-aligned and tilted planes plus a nonzero level
         (which shifts the plane)."""
         grid = _dense_cube_grid(self.vx, half=12, device=self.device)
         world = grid.ijk.float() * self.vx
@@ -142,20 +142,20 @@ class DualContourTests(unittest.TestCase):
             t = torch.tensor(components, device=self.device, dtype=torch.float32)
             return t / t.norm()
 
-        # (plane normal n, offset d, iso level) -> surface is the plane  n.x = d + iso
-        for n, d, iso in [
+        # (plane normal n, offset d, level) -> surface is the plane  n.x = d + level
+        for n, d, level in [
             (unit(1.0, 0.0, 0.0), 0.0, 0.0),
             (unit(0.0, 1.0, 0.0), 0.1, 0.0),
             (unit(1.0, 1.0, 1.0), 0.0, 0.0),
             (unit(2.0, -1.0, 0.0), -0.05, 0.05),
         ]:
             phi = world @ n - d  # exact SDF of the plane (|grad| = 1); unclamped -> no band artifacts
-            v, _, nrm = grid.dual_contour(phi, iso=iso)
+            v, _, nrm = grid.dual_contour(phi, level=level)
             interior = v.abs().amax(dim=1) < 0.45  # exclude the open boundary (block spans +/-0.6)
             self.assertGreater(int(interior.sum()), 0)
             v, nrm = v[interior], nrm[interior]
-            # each interior vertex lies exactly on the plane n.x = d + iso
-            self.assertLess(float((v @ n - (d + iso)).abs().max()), 1e-4)
+            # each interior vertex lies exactly on the plane n.x = d + level
+            self.assertLess(float((v @ n - (d + level)).abs().max()), 1e-4)
             # each interior normal equals the constant plane normal
             self.assertTrue(torch.allclose(nrm, n.expand_as(nrm), atol=1e-4))
 
@@ -163,7 +163,7 @@ class DualContourTests(unittest.TestCase):
         """For a sphere SDF the surface is analytically ``|x| = R``: DC must place every vertex within
         a sub-voxel band of that radius, and (the SDF gradient being exactly radial) every normal must
         point along ``x/|x|``."""
-        v, _, n = self.mesh_grid.dual_contour(self.phi, iso=0.0)
+        v, _, n = self.mesh_grid.dual_contour(self.phi, level=0.0)
         radius = v.norm(dim=1)
         self.assertLess(float((radius - self.R).abs().max()), 1.0 * self.vx)
         self.assertLess(float((radius - self.R).abs().mean()), 0.25 * self.vx)
@@ -198,9 +198,9 @@ class DualContourTests(unittest.TestCase):
         which triangles are emitted -- are the same on every run. The double-atomic QEF sums may
         differ in the last bits of the vertex positions, and so may flip the winding of a
         near-degenerate triangle, so the triangles are compared as vertex sets."""
-        v0, f0, _ = self.mesh_grid.dual_contour(self.phi, iso=0.0, adaptivity=0.5)
+        v0, f0, _ = self.mesh_grid.dual_contour(self.phi, level=0.0, adaptivity=0.5)
         for _ in range(3):
-            v, f, _ = self.mesh_grid.dual_contour(self.phi, iso=0.0, adaptivity=0.5)
+            v, f, _ = self.mesh_grid.dual_contour(self.phi, level=0.0, adaptivity=0.5)
             self.assertTrue(torch.equal(f.sort(dim=1).values, f0.sort(dim=1).values))
             self.assertTrue(torch.allclose(v, v0, atol=1e-5))
 
@@ -210,7 +210,7 @@ class DualContourTests(unittest.TestCase):
         non-manifold edges, and Euler characteristic ``V - E + F == 2`` -- an exact topological
         invariant DC should satisfy for a well-resolved closed SDF. (Normal *direction* is checked in
         test_dc_sphere_radius_and_normals_accurate; this subsumes the generic mesh-validity checks.)"""
-        v, f, n = self.mesh_grid.dual_contour(self.phi, iso=0.0)
+        v, f, n = self.mesh_grid.dual_contour(self.phi, level=0.0)
         self.assertGreater(v.shape[0], 0)
         self.assertGreater(f.shape[0], 0)
         self.assertEqual(n.shape, v.shape)
@@ -309,16 +309,16 @@ class DualContourTests(unittest.TestCase):
 
     def test_dc_rejects_invalid_scalars(self):
         """Out-of-range or non-finite scalar arguments raise instead of being silently clamped or
-        ignored: reduce < 1, adaptivity outside [0, 1.5] (or NaN), and a non-finite iso."""
+        ignored: reduce < 1, adaptivity outside [0, 1.5] (or NaN), and a non-finite level."""
         for kwargs, pattern in [
             ({"reduce": 0}, "reduce"),
             ({"reduce": -3}, "reduce"),
             ({"adaptivity": -0.1}, "adaptivity"),
             ({"adaptivity": 1.6}, "adaptivity"),
             ({"adaptivity": float("nan")}, "adaptivity"),
-            ({"iso": float("nan")}, "iso"),
-            ({"iso": float("inf")}, "iso"),
-            ({"iso": 1e39}, "iso"),  # finite as a double, inf as the float32 the kernels compare in
+            ({"level": float("nan")}, "level"),
+            ({"level": float("inf")}, "level"),
+            ({"level": 1e39}, "level"),  # finite as a double, inf as the float32 the kernels compare in
         ]:
             with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, pattern):
                 self.mesh_grid.dual_contour(self.phi, **kwargs)

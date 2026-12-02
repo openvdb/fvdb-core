@@ -1519,7 +1519,7 @@ meshChunk(const GridBatchData &batchHdl,
 std::tuple<JaggedTensor, JaggedTensor, JaggedTensor>
 dualContour(const GridBatchData &batchHdl,
             const JaggedTensor &field,
-            double iso,
+            double level,
             int reduce,
             double adaptivity) {
     TORCH_CHECK_VALUE(
@@ -1534,10 +1534,10 @@ dualContour(const GridBatchData &batchHdl,
                       "field value count does not match the number of voxels in the grid");
     TORCH_CHECK_VALUE(field.num_outer_lists() == batchHdl.batchSize(),
                       "field batch size does not match the grid batch size");
-    // the kernels compare in float32, so iso must be finite as a float (checked before the cast)
-    TORCH_CHECK_VALUE(std::isfinite(iso) && std::abs(iso) <= std::numeric_limits<float>::max(),
-                      "iso must be a finite float32 value, got ",
-                      iso);
+    // the kernels compare in float32, so level must be finite as a float (checked before the cast)
+    TORCH_CHECK_VALUE(std::isfinite(level) && std::abs(level) <= std::numeric_limits<float>::max(),
+                      "level must be a finite float32 value, got ",
+                      level);
     TORCH_CHECK_VALUE(reduce >= 1, "reduce must be >= 1, got ", reduce);
     // (a NaN adaptivity fails both comparisons)
     TORCH_CHECK_VALUE(
@@ -1599,7 +1599,7 @@ dualContour(const GridBatchData &batchHdl,
                                        gridBegin,
                                        gridEnd,
                                        fieldData,
-                                       (float)iso,
+                                       (float)level,
                                        reduce,
                                        adaptivity,
                                        stream,
