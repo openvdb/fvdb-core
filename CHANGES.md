@@ -10,7 +10,9 @@ NanoVDB paper, ["Dynamic GPU Voxel Grids and Voxel-sequential Processing in Nano
 the batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential
 iteration. Nearly every CUDA operation that derives new topology from existing grids now runs on `TopologyBuilder` and
 builds a whole batch at once, up to 14x faster at batch size 64. Per-voxel stencil and conv kernel-map work runs on the
-`VoxelBlockManager`, where its cost follows active voxels rather than leaf slots.
+`VoxelBlockManager`, where its cost follows active voxels rather than leaf slots: the iteration kernel is up to 3.4x
+faster on large batches and up to 3.1x on sparse single grids, and sparse-convolution kernel maps build 2.3-4.8x faster
+on sparse grids.
 
 Sparse-convolution kernel-map builds are up to 27x faster. A new `masked_igemm` sparse-convolution backend is 1.5-19x
 faster than gather-scatter, and batched `reinitialize_sdf` is up to 45x faster with a third of the scratch memory. The
@@ -28,8 +30,11 @@ adopts NanoVDB's unified buffers for multi-GPU grid storage.
   #886, #889).
 - **NanoVDB `VoxelBlockManager` for voxel-sequential iteration:** sparse-conv kernel maps (both backends),
   `reinitialize_sdf`, `rebuild_narrow_band`, `laplacian_smooth`, `dual_contour`, `coarsened_grid`, `clip`, and
-  `edge_network` iterate a whole batch in one launch at one thread per active voxel. Iteration is up to 2.26x faster
-  on a single sparse grid, and batched ops gain far more (#747, #884, #894, #896).
+  `edge_network` iterate a whole batch in one launch at one thread per active voxel. In PR benchmarks the iteration
+  kernel was 1.6-2.5x faster than the leaf scan on batches of 0.5-2M voxels, about 3x (up to 3.4x) on batches of several
+  million, and 1.4-3.1x faster on single grids at 5-50% leaf occupancy, while dense grids stayed within 5%. Per op,
+  sparse-conv kernel-map builds were 2.3-4.8x faster on sparse grids, `coarsened_grid`'s voxel pass up to 7x faster, and
+  batched `clip` 3x faster (#747, #884, #894, #896).
 - **Sparse convolution:** the new opt-in `masked_igemm` backend is 1.5-19x faster than gather-scatter and 1.07-1.75x
   faster than FlexGEMM on 3x3x3 float16 training steps. Kernel-map builds are up to 27x faster on dense grids,
   2.3-4.8x faster on sparse grids, and gather-scatter's pair order is now deterministic (#819, #838, #884, #896,
@@ -127,10 +132,13 @@ adopts NanoVDB's unified buffers for multi-GPU grid storage.
   - `clip` and `clipped_grid` raise `ValueError` when given fewer per-grid bounds than the batch has grids, instead of
     reading past the list (#894).
 - Adopted NanoVDB's `VoxelBlockManager` (VBM). Each grid batch lazily builds its grids' VBMs in one launch and caches
-  them (about 0.16 bytes per voxel), so per-active-voxel CUDA iteration costs one thread per active voxel instead of
-  one per leaf slot. A whole batch runs in one launch. In PR benchmarks a single grid at 20% leaf occupancy was 2.26x
-  faster, and dense grids were within 5% (#747). `coarsened_grid`, `clip`, `clipped_grid`, and `edge_network` also
-  iterate on the VBM, and batched `clip` no longer fills its bounds table one element at a time (#894).
+  them (about 0.16 bytes per voxel), so per-active-voxel CUDA iteration costs one thread per active voxel instead of one
+  per leaf slot. A whole batch runs in one launch. In PR benchmarks the iteration kernel was 1.6-2.5x faster on batches
+  of 0.5-2M voxels, about 3x (up to 3.4x) on batches of several million, and 1.4-3.1x faster on single grids at 5-50%
+  leaf occupancy. Dense grids were within 5%, and the one-time VBM build pays for itself at about 300-500k active voxels
+  per batch (#747). `coarsened_grid`, `clip`, `clipped_grid`, and `edge_network` also iterate on the VBM, and batched
+  `clip` no longer fills its bounds table one element at a time. Batched `clip` of 64 sparse grids went from 4.29 ms to
+  1.44 ms (#894).
 - Loading an index grid from a `.nvdb` file rebuilds grids with index gaps (indexed stats or tiles, or a `ValueIndex`
   grid), and rejects grids with empty leaves or active tiles with an error that says why. Unpickling checks the same
   (#747, fixes #841).
