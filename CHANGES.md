@@ -5,28 +5,45 @@ fVDB Version History
 
 *77 commits, 301 files changed, 4 contributors.*
 
-This release publishes the low-level Gaussian splatting kernels in `fvdb.functional`, adds a masked implicit GEMM
-sparse-convolution backend and a dual-contouring mesher, and builds most CUDA grid-topology operations for a whole
-batch at once on NanoVDB's `TopologyBuilder` and `VoxelBlockManager`. It also fixes thin-feature erosion in
-`reinitialize_sdf` and moves its smoothing into a separate `laplacian_smooth` operator. Multi-GPU rendering and losses
-are improved, empty jagged structures are supported, fVDB moves to PyTorch 2.14, and multi-GPU grid storage adopts
-NanoVDB's unified buffers.
+This release moves the majority of fVDB's grid operations that can use them onto the two GPU building blocks from our
+NanoVDB paper, ["Dynamic GPU Voxel Grids and Voxel-sequential Processing in NanoVDB"](https://arxiv.org/abs/2611.08665):
+the batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential
+iteration. Nearly every CUDA operation that derives new topology from existing grids now runs on `TopologyBuilder` and
+builds a whole batch at once, up to 14x faster at batch size 64. Per-voxel stencil and conv kernel-map work runs on the
+`VoxelBlockManager`, where its cost follows active voxels rather than leaf slots.
+
+Sparse-convolution kernel-map builds are up to 27x faster. A new `masked_igemm` sparse-convolution backend is 1.5-19x
+faster than gather-scatter, and batched `reinitialize_sdf` is up to 45x faster with a third of the scratch memory. The
+release also publishes the low-level Gaussian splatting kernels in `fvdb.functional`, adds `dual_contour` and
+`laplacian_smooth`, reduces multi-GPU rendering memory, supports empty jagged structures, moves to PyTorch 2.14, and
+adopts NanoVDB's unified buffers for multi-GPU grid storage.
 
 **Highlights:**
 
-- Published Gaussian projection, rasterization, and related kernels as a public API for downstream composition.
-- Added `masked_igemm`, an opt-in CUDA sparse-convolution backend that was 1.5-19x faster than the default
-  gather-scatter backend in PR benchmarks. Sparse-convolution kernel-map builds are up to 27x faster on dense grids.
-- Added `dual_contour` mesh extraction and `laplacian_smooth`, and fixed `reinitialize_sdf` eroding features one to
-  three voxels thick. **Breaking:** `reinitialize_sdf` and `rebuild_narrow_band` no longer smooth.
-- On CUDA, `dilated_grid`, `dual_grid`, `build_padded_grid`, `pruned_grid`, `merged_grid`, and
-  `from_nearest_voxels_to_points` build the whole batch at once, up to 14x faster at batch size 64 in PR benchmarks.
-  Batched `reinitialize_sdf` is up to 45x faster on batches of small grids.
-- Per-active-voxel CUDA work iterates through NanoVDB's `VoxelBlockManager`, so its cost follows active voxels
-  rather than leaf slots.
-- Added fused L1 and L1 + SSIM losses and reduced multi-GPU rendering memory and communication overhead.
-- Accelerated repeated CUDA dense-grid construction by up to 1.9x at batch size 256 in PR benchmarks.
-- Added support for empty and trailing-empty `JaggedTensor` structures and validation for raw constructors.
+- **NanoVDB `TopologyBuilder` everywhere topology is built:** `subdivided_grid`, `coarsened_grid`, `dilated_grid`,
+  `dual_grid`, `build_padded_grid`, `pruned_grid` (and `fvdb.nn.Prune`), `merged_grid`,
+  `from_nearest_voxels_to_points`, and the generated convolution and transposed-convolution grids now build a whole
+  batch in one set of passes, with no per-grid host syncs or storage merges. For the operations that previously
+  built one grid at a time, PR benchmarks at batch size 64 reported 1.7-14x speedups (#835, #776, #777, #882,
+  #886, #889).
+- **NanoVDB `VoxelBlockManager` for voxel-sequential iteration:** sparse-conv kernel maps (both backends),
+  `reinitialize_sdf`, `rebuild_narrow_band`, `laplacian_smooth`, `dual_contour`, `coarsened_grid`, `clip`, and
+  `edge_network` iterate a whole batch in one launch at one thread per active voxel. Iteration is up to 2.26x faster
+  on a single sparse grid, and batched ops gain far more (#747, #884, #894, #896).
+- **Sparse convolution:** the new opt-in `masked_igemm` backend is 1.5-19x faster than gather-scatter and 1.07-1.75x
+  faster than FlexGEMM on 3x3x3 float16 training steps. Kernel-map builds are up to 27x faster on dense grids,
+  2.3-4.8x faster on sparse grids, and gather-scatter's pair order is now deterministic (#819, #838, #884, #896,
+  #897, #898).
+- **SDF and meshing:** `reinitialize_sdf` no longer erodes thin features, needs 2x the field in scratch instead of
+  6x, and is 4-45x faster on batches of small grids. New `dual_contour` meshes a whole batch of narrow-band SDFs
+  with sharp-feature-preserving QEF vertices. **Breaking:** smoothing moves out of `reinitialize_sdf` and
+  `rebuild_narrow_band` into the new `laplacian_smooth` (#670, #796, #875, #895).
+- **Dense grids:** repeated CUDA dense-grid construction is up to 1.9x faster at batch size 256 (#778).
+- **Gaussian splatting:** published projection, rasterization, and related kernels as a public API for downstream
+  composition. Added fused L1 and L1 + SSIM losses. Tile intersection uses less temporary memory and its kernel is
+  32% faster, and multi-GPU backward allocates full gradient buffers only for the cameras each GPU renders (#799,
+  #816, #839, #876).
+- Added support for empty and trailing-empty `JaggedTensor` structures and validation for raw constructors (#812).
 
 **Contributors:** @swahtz, @matthewdcong, @harrism, @phapalova
 
