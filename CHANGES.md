@@ -1,46 +1,47 @@
 fVDB Version History
 ====================
 
-## Version 0.7.0 - In Development
+## Version 0.7.0 - December 2, 2026
 
 *77 commits, 301 files changed, 4 contributors.*
 
-This release moves the majority of fVDB's grid operations that can use them onto the two GPU building blocks from our
-NanoVDB paper, ["Dynamic GPU Voxel Grids and Voxel-sequential Processing in NanoVDB"](https://arxiv.org/abs/2611.08665):
-the batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential
-iteration. Nearly every CUDA operation that derives new topology from existing grids now runs on `TopologyBuilder` and
-builds a whole batch at once, up to 14x faster at batch size 64. Per-voxel stencil and conv kernel-map work runs on the
-`VoxelBlockManager`, where its cost follows active voxels rather than leaf slots: the iteration kernel is up to 3.4x
-faster on large batches and up to 3.1x on sparse single grids, and sparse-convolution kernel maps build 2.3-4.8x faster
-on sparse grids.
+This release moves most of fVDB's grid operations onto the two GPU building blocks from our NanoVDB paper,
+["Dynamic GPU Voxel Grids and Voxel-sequential Processing in NanoVDB"](https://arxiv.org/abs/2611.08665): the
+batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential iteration.
+Nearly every CUDA operation that derives new topology from existing grids now runs on `TopologyBuilder` and builds a
+whole batch at once, up to 14x faster at batch size 64. Per-voxel stencil and kernel-map work runs on the
+`VoxelBlockManager`, so its cost scales with active voxels rather than leaf slots, making iteration up to 3.4x faster
+on large batches and up to 3.1x faster on sparse single grids.
 
-Sparse-convolution kernel-map builds are up to 27x faster. A new `masked_igemm` sparse-convolution backend is 1.5-19x
-faster than gather-scatter, and batched `reinitialize_sdf` is up to 45x faster with a third of the scratch memory. The
-release also publishes the low-level Gaussian splatting kernels in `fvdb.functional`, adds `dual_contour` and
-`laplacian_smooth`, reduces multi-GPU rendering memory, supports empty jagged structures, moves to PyTorch 2.14, and
-adopts NanoVDB's unified buffers for multi-GPU grid storage.
+Sparse convolution gets faster kernel-map builds (gather-scatter builds are up to 27x faster on dense grids and
+2.3-4.8x faster on sparse grids) and a new opt-in `masked_igemm` backend that is 1.5-19x faster than gather-scatter.
+Batched `reinitialize_sdf` is up to 45x faster and uses a third of the scratch memory. The release also publishes the
+low-level Gaussian splatting kernels in `fvdb.functional`, adds `dual_contour` and `laplacian_smooth`, reduces
+multi-GPU rendering memory, supports empty jagged structures, moves to PyTorch 2.14, and adopts NanoVDB's unified
+buffers for multi-GPU grid storage.
+
+Performance figures are PR-reported measurements against each change's pre-change baseline; they are
+workload-specific and not cumulative.
 
 **Highlights:**
 
-- **NanoVDB `TopologyBuilder` everywhere topology is built:** `subdivided_grid`, `coarsened_grid`, `dilated_grid`,
+- **NanoVDB `TopologyBuilder` wherever topology is built:** `subdivided_grid`, `coarsened_grid`, `dilated_grid`,
   `dual_grid`, `build_padded_grid`, `pruned_grid` (and `fvdb.nn.Prune`), `merged_grid`,
-  `from_nearest_voxels_to_points`, and the generated convolution and transposed-convolution grids now build a whole
-  batch in one set of passes, with no per-grid host syncs or storage merges. For the operations that previously
-  built one grid at a time, PR benchmarks at batch size 64 reported 1.7-14x speedups (#835, #776, #777, #882,
-  #886, #889).
-- **NanoVDB `VoxelBlockManager` for voxel-sequential iteration:** sparse-conv kernel maps (both backends),
+  `from_nearest_voxels_to_points`, and generated convolution and transposed-convolution grids now build a whole
+  batch in one set of passes, with no per-grid host syncs or storage merges. Operations that previously built one
+  grid at a time are 1.7-14x faster at batch size 64 (#835, #776, #777, #882, #886, #889).
+- **NanoVDB `VoxelBlockManager` for voxel-sequential iteration:** sparse-convolution kernel maps (both backends),
   `reinitialize_sdf`, `rebuild_narrow_band`, `laplacian_smooth`, `dual_contour`, `coarsened_grid`, `clip`, and
-  `edge_network` iterate a whole batch in one launch at one thread per active voxel. In PR benchmarks the iteration
-  kernel was 1.6-2.5x faster than the leaf scan on batches of 0.5-2M voxels, about 3x (up to 3.4x) on batches of several
-  million, and 1.4-3.1x faster on single grids at 5-50% leaf occupancy, while dense grids stayed within 5%. Per op,
-  sparse-conv kernel-map builds were 2.3-4.8x faster on sparse grids, `coarsened_grid`'s voxel pass up to 7x faster, and
-  batched `clip` 3x faster (#747, #884, #894, #896).
+  `edge_network` iterate a whole batch in one launch with one thread per active voxel. The iteration kernel is
+  1.6-3.4x faster on batches of 0.5M to several million voxels and 1.4-3.1x faster on single grids at 5-50% leaf
+  occupancy, while dense grids stay within 5%. `coarsened_grid`'s voxel pass is up to 7x faster and batched `clip`
+  3x faster (#747, #884, #894, #896).
 - **Sparse convolution:** the new opt-in `masked_igemm` backend is 1.5-19x faster than gather-scatter and 1.07-1.75x
-  faster than FlexGEMM on 3x3x3 float16 training steps. Kernel-map builds are up to 27x faster on dense grids,
-  2.3-4.8x faster on sparse grids, and gather-scatter's pair order is now deterministic (#819, #838, #884, #896,
+  faster than FlexGEMM on 3x3x3 float16 training steps. Gather-scatter kernel-map builds are up to 27x faster on
+  dense grids and 2.3-4.8x faster on sparse grids, and its pair order is now deterministic (#819, #838, #884, #896,
   #897, #898).
 - **SDF and meshing:** `reinitialize_sdf` no longer erodes thin features, needs 2x the field in scratch instead of
-  6x, and is 4-45x faster on batches of small grids. New `dual_contour` meshes a whole batch of narrow-band SDFs
+  6x, and is 4-45x faster on batches of small grids. The new `dual_contour` meshes a whole batch of narrow-band SDFs
   with sharp-feature-preserving QEF vertices. **Breaking:** smoothing moves out of `reinitialize_sdf` and
   `rebuild_narrow_band` into the new `laplacian_smooth` (#670, #796, #875, #895).
 - **Dense grids:** repeated CUDA dense-grid construction is up to 1.9x faster at batch size 256 (#778).
@@ -158,12 +159,12 @@ adopts NanoVDB's unified buffers for multi-GPU grid storage.
   `rebuild_narrow_band`, into `(vertices, faces, normals)` jagged over the batch, and meshes the whole batch together.
   Its isovalue argument is `level`, as in `marching_cubes`. Normals are in world space, so they stay correct for
   anisotropic voxels. Optional cluster-collapse decimation is set with `reduce` and `adaptivity` (#670, #874).
-- Fixed `reinitialize_sdf` eroding features one to three voxels thick a little more with every redistancing
+- Fixed `reinitialize_sdf` eroding features one to three voxels thick, a little more with every redistancing
   sweep. The Godunov solve had no steady state there; interface cells now take a Russo-Smereka subcell update
   that anchors the zero crossing where the input placed it. The distance estimate uses the central-difference
-  gradient norm so oblique surfaces are not overestimated, and is shared with the steepest crossing neighbour so
-  centred one-voxel oblique slabs and rods are fixed points under repeated calls (#796). Slabs and rods thinner
-  than a voxel that sit off-centre on the voxel lattice still drift, levelling off near 0.3 voxels (#891).
+  gradient norm, so oblique surfaces are not overestimated, and is shared with the steepest crossing neighbor, so
+  centered one-voxel oblique slabs and rods are fixed points under repeated calls (#796). Slabs and rods thinner
+  than a voxel that sit off-center on the voxel lattice still drift, leveling off near 0.3 voxels (#891).
 - **Default changes:** `reinitialize_sdf` and `rebuild_narrow_band` default to `order=1` (the converged result does
   not depend on the RK order) and `redistance_iters <= 0` now means `max(20, 6*band)` instead of
   `max(6, round(2.5*band) + 2)` (#796).
@@ -178,17 +179,25 @@ adopts NanoVDB's unified buffers for multi-GPU grid storage.
   raises `ValueError`. The check adds no device synchronization for a field built from the grid (#875).
 - Added `laplacian_smooth` on `Grid`, `GridBatch` and `fvdb.functional`: umbrella-Laplacian smoothing of any
   per-voxel field (`(N,)` or `(N, C)`) with the `SmoothingMode.MEAN_CURVATURE` or `SmoothingMode.TAUBIN`
-  schedule. Inactive face neighbours either contribute nothing (zero flux, the default) or, given a
-  `boundary_value` (`boundary_values` on a batch), continue the centre voxel's sign at that magnitude, which is
+  schedule. Inactive face neighbors either contribute nothing (zero flux, the default) or, given a
+  `boundary_value` (`boundary_values` on a batch), continue the center voxel's sign at that magnitude, which is
   how narrow-band SDFs are smoothed (#875).
 - **Breaking:** Removed the `smooth` and `smoothing` arguments from `reinitialize_sdf` and `rebuild_narrow_band`
   (`Grid`, `GridBatch` and `fvdb.functional`), and made their arguments after `band` keyword-only so old
-  positional calls fail instead of rebinding. `reinitialize_sdf(field, band, smooth=n, smoothing=mode)` is now
-  `reinitialize_sdf`, then `laplacian_smooth(sdf, iterations=n, smoothing_mode=mode, boundary_value=b)` with
-  `b = band * voxel_size` (`boundary_values=` on a batch, one per grid), then `reinitialize_sdf` again.
-  `rebuild_narrow_band(field, band, smooth=n, smoothing=mode)` is now `rebuild_narrow_band(field, band,
-  prune=False)`, the same `laplacian_smooth` on the returned grid, then `rebuild_narrow_band(sdf, band, pad=False)`
-  on that grid (#875).
+  positional calls fail instead of silently rebinding. To migrate, with `b = band * voxel_size` (on a batch, pass
+  `boundary_values=` with one value per grid) (#875):
+
+  ```python
+  # Before: sdf = grid.reinitialize_sdf(field, band, smooth=n, smoothing=mode)
+  sdf = grid.reinitialize_sdf(field, band)
+  sdf = grid.laplacian_smooth(sdf, iterations=n, smoothing_mode=mode, boundary_value=b)
+  sdf = grid.reinitialize_sdf(sdf, band)
+
+  # Before: nb_grid, sdf = grid.rebuild_narrow_band(field, band, smooth=n, smoothing=mode)
+  nb_grid, sdf = grid.rebuild_narrow_band(field, band, prune=False)
+  sdf = nb_grid.laplacian_smooth(sdf, iterations=n, smoothing_mode=mode, boundary_value=b)
+  nb_grid, sdf = nb_grid.rebuild_narrow_band(sdf, band, pad=False)
+  ```
 
 ### Jagged Tensors & Viewer
 
