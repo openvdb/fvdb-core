@@ -4,8 +4,10 @@
 #include <fvdb/detail/GridBatchDataFactory.h>
 #include <fvdb/detail/ops/MakeContiguous.h>
 #include <fvdb/detail/ops/SerializeGrid.h>
+#include <fvdb/detail/utils/nanovdb/GridHeaderUtils.h>
 
 #include <nanovdb/HostBuffer.h>
+#include <nanovdb/tools/VoxelBlockManager.h>
 
 #include <optional>
 
@@ -122,7 +124,13 @@ deserializeGrid(const torch::Tensor &serialized) {
     memcpy(buf.data(), gridBuffer, sizeofGrid);
 
     // Parsing the chain validates what was read back before anything trusts it.
-    GridStorage storage(GridStorage::HostHandle(std::move(buf)));
+    GridStorage::HostHandle handle(std::move(buf));
+    // Grids pickled after being loaded from a file saved without bboxes, before loading computed
+    // them, have none. Computing them changes no voxel index, so pickled features stay aligned.
+    for (uint32_t i = 0; i < handle.gridCount(); ++i) {
+        computeMissingGridBBoxes(handle.grid<nanovdb::ValueOnIndex>(i));
+    }
+    GridStorage storage(std::move(handle));
 
     std::vector<nanovdb::Vec3d> voxelSizes, voxelOrigins;
     voxelSizes.reserve(numGrids);
@@ -132,7 +140,19 @@ deserializeGrid(const torch::Tensor &serialized) {
         voxelOrigins.emplace_back(gridMetadata[i].voxelOrigin());
     }
 
-    return makeGridBatchData(std::move(storage), voxelSizes, voxelOrigins);
+    auto batch = makeGridBatchData(std::move(storage), voxelSizes, voxelOrigins);
+
+    // Grids pickled before load-time checking may not meet the layout fVDB's CUDA ops iterate
+    // through (see nanovdb/tools/VoxelBlockManager.h). Rebuilding one would renumber its voxels
+    // and misalign any pickled features, so such grids are rejected instead.
+    for (int64_t bi = 0; bi < batch->batchSize(); ++bi) {
+        TORCH_CHECK_VALUE(nanovdb::tools::isVoxelBlockManagerCompatible(batch->hostGridPtrAt(bi)),
+                          "Serialized grid ",
+                          bi,
+                          " has leaves with no active voxels, active tiles, or gaps in its value "
+                          "indices, which fVDB cannot load.");
+    }
+    return batch;
 }
 
 } // namespace ops

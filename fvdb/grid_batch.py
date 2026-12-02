@@ -1058,30 +1058,61 @@ class GridBatch:
 
         return functional.marching_cubes_batch(self, field, level)
 
+    def dual_contour(
+        self,
+        field: JaggedTensor,
+        iso: float = 0.0,
+        reduce: int = 1,
+        adaptivity: float = 0.0,
+    ) -> tuple[JaggedTensor, JaggedTensor, JaggedTensor]:
+        """Extract a dual-contouring (DC + QEF) mesh from a per-voxel SDF on this grid batch.
+
+        Places one vertex per surface cell via quadratic-error-function minimization (sharp-feature
+        preserving), with optional cluster-collapse decimation. Needs a narrow-band SDF with a
+        >= ~3-voxel band for a watertight result (e.g. from :meth:`rebuild_narrow_band`). CUDA only.
+        Normals are mapped to world space, so they stay correct for anisotropic voxel sizes; vertex
+        placement and the adaptivity flatness angle are evaluated in index space.
+
+        Args:
+            field (JaggedTensor): Per-voxel signed distance values, finite as float32 and jagged like the grid's voxels (one value per voxel).
+            iso (float): Isovalue at which to extract the surface; must be finite as a float32 value.
+            reduce (int): Uniform ``F x F x F`` cluster-collapse decimation block size. ``reduce=1`` is full detail only when ``adaptivity == 0``; when ``adaptivity > 0`` it instead sets the coarse-block size for the adaptive collapse (default ``8`` when ``reduce == 1``). Must be ``>= 1``.
+            adaptivity (float): Curvature-adaptive decimation in ``[0, 1.5]`` (``0`` = off; values outside the range raise). When ``> 0``, flat blocks are collapsed while features keep full detail, so the mesh is simplified even at ``reduce=1``.
+
+        Returns:
+            vertices (JaggedTensor): Mesh vertex positions, shape ``(batch_size, -1, 3)``.
+            faces (JaggedTensor): Triangle face indices, shape ``(batch_size, -1, 3)``.
+            normals (JaggedTensor): Per-vertex (normalized SDF gradient) normals, shape ``(batch_size, -1, 3)``.
+
+        .. seealso:: :meth:`Grid.dual_contour`
+        """
+        from . import functional
+
+        return functional.dual_contour_batch(self, field, iso, reduce, adaptivity)
+
     def reinitialize_sdf(
         self,
         field: JaggedTensor,
         band: int = 3,
-        smooth: int = 0,
-        order: int = 3,
-        smoothing: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
+        *,
+        order: int = 1,
         redistance_iters: int = -1,
     ) -> JaggedTensor:
         """Re-initialize a signed per-voxel field into an SDF on this grid batch (topology unchanged).
 
-        Redistances ``field`` to ``|grad phi| = 1`` (TVD-RK Godunov eikonal solve with a frozen
-        Peng sign), then optionally de-staircases it with curvature-based smoothing.
+        Redistances ``field`` to ``|grad phi| = 1`` (TVD-RK Godunov eikonal solve with a frozen Peng
+        sign and a Russo-Smereka subcell fix that anchors the zero crossing). To de-staircase the
+        result, smooth it with :meth:`laplacian_smooth` and redistance again.
 
         Args:
             field (JaggedTensor): Per-voxel signed field values.
             band (int): Narrow-band half-width in voxels (clamps the field to ``[-band*vx, band*vx]``).
-            smooth (int): Number of smoothing passes (``0`` disables smoothing).
-            order (int): TVD-RK order, one of ``1``, ``2``, or ``3``.
-            smoothing (SmoothingMode): Which Laplacian flow each smoothing pass applies --
-                :attr:`~fvdb.SmoothingMode.MEAN_CURVATURE` (default) or
-                :attr:`~fvdb.SmoothingMode.TAUBIN` (volume-preserving). Only used when ``smooth > 0``.
+            order (int): TVD-RK order, one of ``1`` (default), ``2``, or ``3``. The order does not
+                change the converged result; ``1`` is the cheapest in time and memory.
             redistance_iters (int): Number of redistancing sweeps; ``<= 0`` uses the default
-                ``max(6, round(2.5*band) + 2)``.
+                ``max(20, 6*band)``. Values propagate about ``0.4`` voxels per sweep, so a small
+                explicit value renormalizes the field only within about ``0.4*redistance_iters``
+                voxels of the surface.
 
         Returns:
             sdf (JaggedTensor): The re-initialized SDF, same per-voxel ordering as ``field``.
@@ -1089,8 +1120,8 @@ class GridBatch:
         Note:
             * ``field`` must represent the intended inside/outside regions and zero crossings. Its
               magnitudes need not be accurate distances, but affect convergence, accuracy, and
-              sub-voxel surface location. With ``smooth=0`` redistancing aims to preserve the input
-              surface, subject to discretization error; smoothing moves it and then re-redistances.
+              sub-voxel surface location. Redistancing aims to preserve the input surface, subject
+              to discretization error.
             * Values must be finite, with shape ``(N,)`` or ``(N, 1)`` (for a batch, the shape of
               ``field.jdata``). Invalid shapes and NaN/Inf values raise ``ValueError``.
             * The surface is where the field changes sign between *active* voxels; one active voxel
@@ -1099,15 +1130,19 @@ class GridBatch:
               result is the constant ``-/+band*vx`` and :meth:`rebuild_narrow_band` returns an empty
               band for that grid, which is correct for e.g. a tile that lies entirely inside an
               object.
-            * Inactive neighbours read as ``+/-band*vx`` using the adjacent voxel's frozen sign during
-              redistancing and its current sign during smoothing. Both filled solids (interior active)
-              and narrow bands whose interior is inactive are valid inputs. Leave no-data voxels
-              *inactive* rather than assigning them NaN/Inf values.
+            * Inactive neighbours read as ``+/-band*vx`` using the adjacent voxel's frozen sign.
+              Both filled solids (interior active) and narrow bands whose interior is inactive are
+              valid inputs. Leave no-data voxels *inactive* rather than assigning them NaN/Inf
+              values.
             * Voxels whose value is exactly ``0`` have a zero frozen sign and are left at ``0`` by the
               redistance (a no-data pass-through; :meth:`ray_implicit_intersection` treats exact
-              ``0`` as a gap). Their signed neighbours, however, see them as an interface and are
-              redistanced toward them, and smoothing blends them -- prune such voxels first when you
-              can.
+              ``0`` as a gap). They do not make their neighbours interface cells, but the neighbours'
+              Godunov update reads them as a zero level and redistances toward them -- prune such
+              voxels first when you can.
+            * Features thinner than a voxel cannot be resolved. The input's zero crossings are kept
+              for centred one-voxel slabs and rods, but slabs and rods thinner than a voxel that sit
+              off-centre on the voxel lattice drift by up to 0.09 voxels per call, levelling off
+              near 0.3 voxels over repeated calls, without flipping signs (#891).
             * Each grid must have isotropic voxels (``ValueError`` otherwise); grids in the batch
               may differ from one another. CUDA only; ``float32`` or ``float64``.
 
@@ -1115,15 +1150,14 @@ class GridBatch:
         """
         from . import functional
 
-        return functional.reinitialize_sdf_batch(self, field, band, smooth, order, smoothing, redistance_iters)
+        return functional.reinitialize_sdf_batch(self, field, band, order=order, redistance_iters=redistance_iters)
 
     def rebuild_narrow_band(
         self,
         field: JaggedTensor,
         band: int = 3,
-        smooth: int = 0,
-        order: int = 3,
-        smoothing: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
+        *,
+        order: int = 1,
         redistance_iters: int = -1,
         pad: bool = True,
         prune: bool = True,
@@ -1131,18 +1165,15 @@ class GridBatch:
         """Rebuild a signed field into a clean narrow-band SDF on a (possibly pruned) grid batch.
 
         If ``pad`` is ``True`` the grid is first dilated by ``band`` voxels so the redistance has
-        room to build a full-width band, then :meth:`reinitialize_sdf` is run, and finally, if
+        room to fill the full ``+/-band*vx`` band, then :meth:`reinitialize_sdf` is run, and finally, if
         ``prune`` is ``True``, the grid is pruned to the voxels strictly inside the band
         (``|phi| < band*vx*0.999``).
 
         Args:
             field (JaggedTensor): Per-voxel signed field values.
             band (int): Narrow-band half-width in voxels.
-            smooth (int): Number of smoothing passes (``0`` disables smoothing).
-            order (int): TVD-RK order, one of ``1``, ``2``, or ``3``.
-            smoothing (SmoothingMode): Which Laplacian flow each smoothing pass applies --
-                :attr:`~fvdb.SmoothingMode.MEAN_CURVATURE` (default) or
-                :attr:`~fvdb.SmoothingMode.TAUBIN` (volume-preserving). Only used when ``smooth > 0``.
+            order (int): TVD-RK order, one of ``1`` (default), ``2``, or ``3``. The order does not
+                change the converged result; ``1`` is the cheapest in time and memory.
             redistance_iters (int): Number of redistancing sweeps; ``<= 0`` uses the default.
             pad (bool): If ``True`` (default) dilate by ``band`` first so the output band is a full
                 ``band`` voxels wide even if the input grid was thinner. The dilation grows one layer
@@ -1158,15 +1189,55 @@ class GridBatch:
         Note:
             Applying this to its own output reproduces it (up to a voxel layer at the band edge).
             See :meth:`reinitialize_sdf` for the input contract (sign trusted, inactive neighbours
-            continue the adjacent sign, exact-``0`` voxels are no-data pass-through).
+            continue the adjacent sign, exact-``0`` voxels are no-data pass-through) and
+            :func:`fvdb.functional.rebuild_narrow_band_batch` for how to smooth while rebuilding.
 
         .. seealso:: :meth:`Grid.rebuild_narrow_band`
         """
         from . import functional
 
         return functional.rebuild_narrow_band_batch(
-            self, field, band, smooth, order, smoothing, redistance_iters, pad, prune
+            self, field, band, order=order, redistance_iters=redistance_iters, pad=pad, prune=prune
         )
+
+    def laplacian_smooth(
+        self,
+        field: JaggedTensor,
+        iterations: int = 1,
+        smoothing_mode: SmoothingMode = SmoothingMode.MEAN_CURVATURE,
+        boundary_values: NumericMaxRank1 | None = None,
+    ) -> JaggedTensor:
+        """Smooth a per-voxel field on this grid batch with the 6-neighbour umbrella Laplacian.
+
+        Each pass moves every voxel toward the mean of its six face neighbours,
+        ``out = (1 - w) * in + w * mean(neighbours)``, for every channel independently; ``smoothing_mode``
+        selects the passes per iteration (see :class:`~fvdb.SmoothingMode`). The grid topology is
+        unchanged.
+
+        Args:
+            field (JaggedTensor): Per-voxel values with ``jdata`` of shape ``(N,)`` or ``(N, C)``,
+                ``float32`` or ``float64``.
+            iterations (int): Number of smoothing iterations (``0`` returns a copy).
+            smoothing_mode (SmoothingMode): The smoothing schedule each iteration applies.
+            boundary_values (NumericMaxRank1 | None): How an inactive face
+                neighbour is read. ``None`` (default) for zero flux (the face contributes nothing),
+                or a non-negative ``b`` -- one for the batch or one per grid -- read as ``-b`` beside
+                a negative centre value and ``+b`` otherwise (sign continuation, for signed fields;
+                for a narrow-band SDF pass ``band`` times each grid's voxel size, read on the host with
+                :meth:`voxel_size_at` so the call needs no synchronization).
+
+        Returns:
+            smoothed (JaggedTensor): The smoothed field, same shape and ordering as ``field``.
+
+        Note:
+            Smoothing moves the zero crossing of a signed field; redistance afterwards with
+            :meth:`reinitialize_sdf`. See :func:`fvdb.functional.laplacian_smooth_batch` for details.
+
+        .. seealso:: :meth:`Grid.laplacian_smooth`
+        """
+        from . import functional
+
+        return functional.laplacian_smooth_batch(self, field, iterations, smoothing_mode, boundary_values)
 
     def max_pool(
         self,

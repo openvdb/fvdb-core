@@ -126,6 +126,8 @@ Meshing and TSDF Integration
 
 .. autofunction:: marching_cubes_batch
 .. autofunction:: marching_cubes_single
+.. autofunction:: dual_contour_batch
+.. autofunction:: dual_contour_single
 .. autofunction:: integrate_tsdf_batch
 .. autofunction:: integrate_tsdf_single
 .. autofunction:: integrate_tsdf_with_features_batch
@@ -139,6 +141,13 @@ Signed Distance Fields
 .. autofunction:: reinitialize_sdf_single
 .. autofunction:: rebuild_narrow_band_batch
 .. autofunction:: rebuild_narrow_band_single
+
+
+Smoothing
+---------
+
+.. autofunction:: laplacian_smooth_batch
+.. autofunction:: laplacian_smooth_single
 
 
 Grid Topology
