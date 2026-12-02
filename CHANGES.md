@@ -7,9 +7,10 @@ fVDB Version History
 
 This release moves most of fVDB's grid operations onto the two GPU building blocks from our NanoVDB paper,
 ["Dynamic GPU Voxel Grids and Voxel-sequential Processing in NanoVDB"](https://arxiv.org/abs/2611.08665), which
-was published at SIGGRAPH Asia 2026 and garnered a Best Paper Award: the batch-capable `TopologyBuilder` for topology construction and the `VoxelBlockManager` for voxel-sequential iteration.
-Nearly every CUDA operation that derives new topology from existing grids now runs on `TopologyBuilder` and builds a
-whole batch at once, up to 14x faster at batch size 64. Per-voxel stencil and kernel-map work runs on the
+was published at SIGGRAPH Asia 2026 and garnered a Best Paper Award: the batch-capable `TopologyBuilder` for
+topology construction and the `VoxelBlockManager` for voxel-sequential iteration. Nearly every CUDA operation that
+derives new topology from existing grids now runs on `TopologyBuilder` and builds a whole batch at once, up to 14x
+faster at batch size 64. Per-voxel stencil and kernel-map work runs on the
 `VoxelBlockManager`, so its cost scales with active voxels rather than leaf slots, making iteration up to 3.4x faster
 on large batches and up to 3.1x faster on sparse single grids.
 
