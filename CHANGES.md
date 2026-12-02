@@ -3,15 +3,27 @@ fVDB Version History
 
 ## Version 0.7.0 - In Development
 
-*49 commits, 223 files changed, 4 contributors.*
+*77 commits, 301 files changed, 4 contributors.*
 
-This release publishes the low-level Gaussian splatting kernels in `fvdb.functional`, improves multi-GPU rendering
-and losses, and accelerates CUDA dense-grid construction. It also supports empty jagged structures, updates to
-PyTorch 2.14, and adopts NanoVDB's unified buffers for multi-GPU grid storage.
+This release publishes the low-level Gaussian splatting kernels in `fvdb.functional`, adds a masked implicit GEMM
+sparse-convolution backend and a dual-contouring mesher, and builds most CUDA grid-topology operations for a whole
+batch at once on NanoVDB's `TopologyBuilder` and `VoxelBlockManager`. It also fixes thin-feature erosion in
+`reinitialize_sdf` and moves its smoothing into a separate `laplacian_smooth` operator. Multi-GPU rendering and losses
+are improved, empty jagged structures are supported, fVDB moves to PyTorch 2.14, and multi-GPU grid storage adopts
+NanoVDB's unified buffers.
 
 **Highlights:**
 
 - Published Gaussian projection, rasterization, and related kernels as a public API for downstream composition.
+- Added `masked_igemm`, an opt-in CUDA sparse-convolution backend that was 1.5-19x faster than the default
+  gather-scatter backend in PR benchmarks. Sparse-convolution kernel-map builds are up to 27x faster on dense grids.
+- Added `dual_contour` mesh extraction and `laplacian_smooth`, and fixed `reinitialize_sdf` eroding features one to
+  three voxels thick. **Breaking:** `reinitialize_sdf` and `rebuild_narrow_band` no longer smooth.
+- On CUDA, `dilated_grid`, `dual_grid`, `build_padded_grid`, `pruned_grid`, `merged_grid`, and
+  `from_nearest_voxels_to_points` build the whole batch at once, up to 14x faster at batch size 64 in PR benchmarks.
+  Batched `reinitialize_sdf` is up to 45x faster on batches of small grids.
+- Per-active-voxel CUDA work iterates through NanoVDB's `VoxelBlockManager`, so its cost follows active voxels
+  rather than leaf slots.
 - Added fused L1 and L1 + SSIM losses and reduced multi-GPU rendering memory and communication overhead.
 - Accelerated repeated CUDA dense-grid construction by up to 1.9x at batch size 256 in PR benchmarks.
 - Added support for empty and trailing-empty `JaggedTensor` structures and validation for raw constructors.
@@ -37,39 +49,90 @@ PyTorch 2.14, and adopts NanoVDB's unified buffers for multi-GPU grid storage.
 - **Breaking (private bindings):** Replace `project_gaussians_unscented_fwd` with `project_gaussians_ut_fwd`,
   and use `rasterize_num_contributing_gaussians_sparse` and `rasterize_contributing_gaussian_ids_sparse`
   in place of the former `sparse_rasterize_*` contributor functions (#799).
-- Added fused L1 and L1 + SSIM to `fvdb.utils.metrics`. Fixed allocator mismatches in multi-GPU fused
-  losses and cleaned up image prefetching and transfer code (#816, #820, #840).
+- Added fused L1 and L1 + SSIM to `fvdb.utils.metrics`, including `uint16` targets. Fixed allocator mismatches in
+  multi-GPU fused losses and cleaned up image prefetching and transfer code (#816, #820, #840, #876).
 - Improved multi-GPU locality, switched intersection sorting to radix sort, limited intersections to each
   device's cameras, and used padded NCCL reduce-scatter for uneven gradient sizes. Reduced tile-intersection
   memory use and removed redundant jagged wrapping in rasterization backward (#801, #822, #833, #836, #839, #842).
+- Multi-GPU rasterization backward keeps each camera's Gaussian ownership through gradient reduction and output
+  copies. Each GPU allocates full gradient buffers only for the cameras it renders, and tile and gradient
+  partitions are balanced across GPUs. Prefetching is limited to backward outputs (#876).
 - Fixed sparse layout and packed rasterization validation, including out-of-image and duplicate pixel
   selections. Gaussian projection backward now accepts omitted depth gradients (#799, #830, #843).
 - Chunked world-space rasterization channels to bound register use and compilation time and standardized
   screen-space backward naming (#821, #847).
 
-### Grid Construction, Storage & Jagged Tensors
+### Sparse Convolution
+
+- Added `masked_igemm`, an opt-in `ConvolutionPlan` backend for CUDA, selected with
+  `expert_config={"backend": "masked_igemm"}`. It runs submanifold and strided convolutions and their transposes,
+  forward and backward, for any kernel size, stride, and channel count, in float16, bfloat16, and float32. Float32
+  runs as TF32 when TF32 is enabled and as 3xTF32, which matches IEEE float32 accuracy, when it is not. float64 inputs
+  and CPU grids fall back to gather-scatter with a one-time warning. Under `torch.use_deterministic_algorithms(True)`
+  every result is bitwise repeatable. In PR benchmarks on an RTX PRO 6000, it was 1.5-19x faster than gather-scatter,
+  and 1.07-1.75x faster than FlexGEMM on 3x3x3 float16 training steps with at least 64 channels (#819).
+- Faster CUDA kernel-map (topology) builds:
+  - Warp-aggregated the per-tap counter atomics in the gather-scatter build: 3.2-27.7x faster on dense 3x3x3
+    grids (#838).
+  - Both builders iterate the output grid through its `VoxelBlockManager`. Gather-scatter builds are 2.3-4.8x
+    faster on sparse grids and masked IGEMM builds up to 1.56x faster, with no slowdown on dense grids. Masked
+    IGEMM kernels with more than 32 taps join them with a launch capped at one block per SM, 1.0-1.8x faster at
+    5x5x5 and 7x7x7 (#884, #896).
+  - Gather-scatter places its CUDA pairs without atomics: 1.14-2.24x faster. Each tap's pairs come out in
+    output-voxel order, identically on every run (#897).
+  - Sped up masked IGEMM's weight-gradient pair-list fill and tap loops: full builds are 1.13-1.31x faster at
+    5x5x5 and 7x7x7, with bitwise-identical output (#898).
+
+### Grid Construction, Topology & Storage
 
 - CUDA `GridBatch.from_dense` builds one grid and replicates it with doubling copies and a single header
   kernel. PR benchmarks on RTX PRO 6000 Blackwell reported roughly 1.9x faster construction for 256 identical
   grids (#778).
+- Batched CUDA topology passes now run on NanoVDB's batch-capable `TopologyBuilder`, which replaces the sort-based
+  engine from 0.6.0 and produces bit-identical refine, coarsen, and dilate topology. Each pass is split into chunks
+  of at most `FVDB_TOPOLOGY_MAX_TILES` root tiles (default 64), which caps the builder's scratch near 1.1 GiB (#835).
+- On CUDA, these operations build the whole batch in batched topology passes instead of one grid at a time,
+  with no per-grid host syncs or storage merge:
+  - `dilated_grid` (#777)
+  - `dual_grid` and `build_padded_grid`, including `exclude_border` erosion (#776, #886)
+  - `pruned_grid` and `fvdb.nn.Prune` (#886)
+  - `merged_grid` (#889)
+  - `from_nearest_voxels_to_points` (#882)
+
+  At batch size 64, PR benchmarks reported speedups of 1.7-14x. Peak memory grows for batches of more than one grid
+  because the builder allocates about 16.5 MiB per speculative root tile, up to the `FVDB_TOPOLOGY_MAX_TILES` cap.
+- **Behavior changes:**
+  - `pruned_grid` raises `ValueError` when the mask's per-grid split differs from the grid's voxel offsets. Before, a
+    short mask was read past its end, and on CUDA a mask with a different split pruned the wrong voxels (#886).
+  - `merged_grid` raises `ValueError` when it merges a zero-grid batch with a non-empty one, instead of returning an
+    empty batch (#889).
+  - `build_padded_grid` rejects `bmax == INT_MAX` and `bmax - bmin > INT_MAX` with `ValueError` (#776).
+  - `clip` and `clipped_grid` raise `ValueError` when given fewer per-grid bounds than the batch has grids, instead of
+    reading past the list (#894).
+- Adopted NanoVDB's `VoxelBlockManager` (VBM). Each grid batch lazily builds its grids' VBMs in one launch and caches
+  them (about 0.16 bytes per voxel), so per-active-voxel CUDA iteration costs one thread per active voxel instead of
+  one per leaf slot. A whole batch runs in one launch. In PR benchmarks a single grid at 20% leaf occupancy was 2.26x
+  faster, and dense grids were within 5% (#747). `coarsened_grid`, `clip`, `clipped_grid`, and `edge_network` also
+  iterate on the VBM, and batched `clip` no longer fills its bounds table one element at a time (#894).
+- Loading an index grid from a `.nvdb` file rebuilds grids with index gaps (indexed stats or tiles, or a `ValueIndex`
+  grid), and rejects grids with empty leaves or active tiles with an error that says why. Unpickling checks the same
+  (#747, fixes #841).
 - **Breaking (C++):** Removed the deprecated `TorchDeviceBuffer` and `TorchStorageResource`. PrivateUse1
   grids now use `UnifiedGridBuffer` over `TorchUnifiedResource` for NanoVDB 14.0. Their `GridStorage` reports
   `isDevice()` and exposes `unifiedHandle()`. Calling `deviceHandle()` throws. Use `deviceBytes()` and `deviceGridAt()`
   for code shared with CUDA. `TorchDeviceResource` and `GridStorage::deviceProto` accept CUDA devices only
   (#845).
 - Updated the NanoVDB pin and switched to its exported CMake target. Grid metadata can now be freed in a
-  forked child without entering a CUDA device guard (#815, #834, #837).
-- Supported empty jagged tensors and trailing empty outer lists, and added validation for raw
-  `JaggedTensor` constructors (#812).
-- Fixed Viewer shutdown and the port getter (#810).
+  forked child without entering a CUDA device guard (#815, #834, #837, #880).
 
-### Development & CI
+### SDF & Meshing
 
-- Switched Python formatting from Black to Ruff, checked binding stubs against the compiled extension,
-  and added type checking for `fvdb.functional` (#804, #807, #823).
-
-### SDF & Ray Traversal
-
+- Added `dual_contour` on `Grid`, `GridBatch`, and `fvdb.functional` (`dual_contour_single` and
+  `dual_contour_batch`): a CUDA dual-contouring mesher that places one vertex per surface cell by minimizing a
+  quadratic error function, which keeps sharp features. It meshes a narrow-band SDF, such as the output of
+  `rebuild_narrow_band`, into `(vertices, faces, normals)` jagged over the batch, and meshes the whole batch together.
+  Normals are in world space, so they stay correct for anisotropic voxels. Optional cluster-collapse decimation is set
+  with `reduce` and `adaptivity` (#670).
 - Fixed `reinitialize_sdf` eroding features one to three voxels thick a little more with every redistancing
   sweep. The Godunov solve had no steady state there; interface cells now take a Russo-Smereka subcell update
   that anchors the zero crossing where the input placed it. The distance estimate uses the central-difference
@@ -82,14 +145,17 @@ PyTorch 2.14, and adopts NanoVDB's unified buffers for multi-GPU grid storage.
 - Reduced `reinitialize_sdf` peak scratch memory from 6x the field (7x at order 2) to 2x at order 1 or 2 and 3x at
   order 3. The input tensor doubles as the frozen phi0, and the non-finite check reduces the field to its min and
   max instead of materializing a per-voxel mask (#796).
+- `reinitialize_sdf` redistances a whole batch with one kernel launch per RK stage, with no per-grid stream
+  synchronization. Outputs are bitwise identical, and batches of small grids are 4-45x faster. Scratch now spans
+  the batch instead of the largest grid (#895).
 - Fixed `GridBatch.reinitialize_sdf` and `rebuild_narrow_band` accepting a field whose rows are split between grids
   differently from the grid batch, which redistanced and pruned against the wrong grid's rows. Such a field now
-  raises `ValueError`. The check adds no device synchronization for a field built from the grid.
+  raises `ValueError`. The check adds no device synchronization for a field built from the grid (#875).
 - Added `laplacian_smooth` on `Grid`, `GridBatch` and `fvdb.functional`: umbrella-Laplacian smoothing of any
   per-voxel field (`(N,)` or `(N, C)`) with the `SmoothingMode.MEAN_CURVATURE` or `SmoothingMode.TAUBIN`
   schedule. Inactive face neighbours either contribute nothing (zero flux, the default) or, given a
   `boundary_value` (`boundary_values` on a batch), continue the centre voxel's sign at that magnitude, which is
-  how narrow-band SDFs are smoothed.
+  how narrow-band SDFs are smoothed (#875).
 - **Breaking:** Removed the `smooth` and `smoothing` arguments from `reinitialize_sdf` and `rebuild_narrow_band`
   (`Grid`, `GridBatch` and `fvdb.functional`), and made their arguments after `band` keyword-only so old
   positional calls fail instead of rebinding. `reinitialize_sdf(field, band, smooth=n, smoothing=mode)` is now
@@ -97,7 +163,18 @@ PyTorch 2.14, and adopts NanoVDB's unified buffers for multi-GPU grid storage.
   `b = band * voxel_size` (`boundary_values=` on a batch, one per grid), then `reinitialize_sdf` again.
   `rebuild_narrow_band(field, band, smooth=n, smoothing=mode)` is now `rebuild_narrow_band(field, band,
   prune=False)`, the same `laplacian_smooth` on the returned grid, then `rebuild_narrow_band(sdf, band, pad=False)`
-  on that grid.
+  on that grid (#875).
+
+### Jagged Tensors & Viewer
+
+- Supported empty jagged tensors and trailing empty outer lists, and added validation for raw
+  `JaggedTensor` constructors (#812).
+- Fixed Viewer shutdown and the port getter (#810).
+
+### Development & CI
+
+- Switched Python formatting from Black to Ruff, checked binding stubs against the compiled extension,
+  and added type checking for `fvdb.functional` (#804, #807, #823).
 
 ## Version 0.6.0 - September 18, 2026
 
