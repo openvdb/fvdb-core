@@ -4,7 +4,8 @@
 #
 # Finish a release: tag, create adopt branch, open adopt PR, create GitHub Release.
 # Works for both minor releases (PATCH == 0) and hotfix releases (PATCH > 0).
-# Hotfix releases skip the adopt branch -- changes are not merged back into main.
+# Hotfix releases skip the adopt branch -- changes are not merged back into main --
+# and instead open a PR that updates the stable docs version on main.
 #
 # Usage: ./devtools/finish-release.sh <version> [options]
 # Example: ./devtools/finish-release.sh 0.4.0 --remote upstream
@@ -30,7 +31,12 @@ Finish a release by tagging the release branch and creating a GitHub Release.
 For minor releases (PATCH == 0), also creates an adopt branch to reconcile
 versions and merge release work back into main. Hotfix releases (PATCH > 0)
 skip the adopt branch since fixes should already be on main or are specific
-to the release branch.
+to the release branch; instead they open a PR updating the stable docs
+version on main when the hotfix is the newest release.
+
+Before tagging, checks that the release branch's docs match what
+update-doc-versions.sh would write for this version, so the tag that Read the
+Docs builds /en/stable/ from has correct install commands.
 
 Arguments:
   <version>       Release version in MAJOR.MINOR.PATCH format (e.g. 0.4.0)
@@ -88,6 +94,28 @@ set_version() {
     sed -i "s/^version = \".*\"/version = \"${new_version}\"/" "$REPO_ROOT/pyproject.toml"
 }
 
+get_doc_version_from_ref() {
+    local ref="$1"
+    git show "${ref}:docs/conf.py" 2>/dev/null \
+        | grep '^fvdb_core_stable_version = ' \
+        | sed 's/^fvdb_core_stable_version = "\(.*\)"/\1/' || true
+}
+
+# True when $1 is a strictly newer MAJOR.MINOR.PATCH than $2 (or $2 is empty).
+version_gt() {
+    [[ -z "$2" ]] && return 0
+    [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
+}
+
+# Run update-doc-versions.sh for this release against the working tree,
+# reading the released torch/CUDA/Python versions from $1 if it exists.
+update_docs() {
+    local versions_json="$1"
+    local args=("$VERSION")
+    [[ -f "$versions_json" ]] && args+=(--versions-json "$versions_json")
+    "$DOC_SCRIPT" "${args[@]}"
+}
+
 # --- argument parsing ---------------------------------------------------------
 VERSION=""
 while [[ $# -gt 0 ]]; do
@@ -119,7 +147,18 @@ IS_HOTFIX=false
 
 if ! $IS_HOTFIX; then
     ADOPT_BRANCH="adopt/v${BRANCH_SUFFIX}"
+else
+    DOCS_BRANCH="docs/stable-version-${VERSION}"
 fi
+
+# The checkouts below replace the working tree, and the release branch may
+# carry an older update-doc-versions.sh (or none), so run a saved copy.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_FINISH_TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$_FINISH_TMPDIR"' EXIT
+DOC_SCRIPT="$_FINISH_TMPDIR/update-doc-versions.sh"
+cp "$SCRIPT_DIR/update-doc-versions.sh" "$DOC_SCRIPT"
+chmod +x "$DOC_SCRIPT"
 
 # --- pre-flight checks -------------------------------------------------------
 cd "$REPO_ROOT"
@@ -159,6 +198,8 @@ if ! $DRY_RUN; then
         if git show-ref --verify --quiet "refs/heads/$ADOPT_BRANCH"; then
             die "branch $ADOPT_BRANCH already exists; delete it first if re-running"
         fi
+    elif git show-ref --verify --quiet "refs/heads/$DOCS_BRANCH"; then
+        die "branch $DOCS_BRANCH already exists; delete it first if re-running"
     fi
 fi
 
@@ -191,6 +232,20 @@ fi
 log "Checking out $RELEASE_BRANCH..."
 run git checkout "$RELEASE_BRANCH"
 
+# --- verify the docs on the release branch are up to date ---------------------
+log "Checking docs on $RELEASE_BRANCH match the $VERSION release..."
+if ! $DRY_RUN; then
+    update_docs "$REPO_ROOT/.github/versions.json" >/dev/null
+    if ! git diff --quiet; then
+        STALE_FILES="$(git diff --name-only | tr '\n' ' ')"
+        git checkout -- .
+        git checkout main >/dev/null 2>&1 || true
+        die "docs on $RELEASE_BRANCH are out of date for $VERSION ($STALE_FILES)." \
+            "Run 'devtools/update-doc-versions.sh $VERSION --versions-json .github/versions.json'" \
+            "on $RELEASE_BRANCH, merge the result, wait for the publish workflow, and re-run."
+    fi
+fi
+
 log "Creating signed tag $TAG..."
 if ! $DRY_RUN; then
     git tag -s -m "Release $TAG" "$TAG"
@@ -222,6 +277,40 @@ if ! $IS_HOTFIX; then
     else
         log "Pushing $ADOPT_BRANCH to $REMOTE..."
         git push "$REMOTE" "$ADOPT_BRANCH"
+    fi
+fi
+
+# --- hotfix: update the stable docs version on main ---------------------------
+# Minor releases reach main through the adopt branch. Hotfixes have no adopt
+# branch, so put the docs update on its own branch off main -- but only when the
+# hotfix is newer than what main's docs already show, so a hotfix of an older
+# series never moves main's install commands backwards.
+DOCS_PR=false
+if $IS_HOTFIX && ! $DRY_RUN; then
+    MAIN_DOC_VERSION="$(get_doc_version_from_ref main)"
+    if git cat-file -e main:docs/conf.py 2>/dev/null && version_gt "$VERSION" "$MAIN_DOC_VERSION"; then
+        log "Creating $DOCS_BRANCH from main (docs at ${MAIN_DOC_VERSION:-unset})..."
+        git checkout -b "$DOCS_BRANCH" main
+        TAG_VERSIONS_JSON="$_FINISH_TMPDIR/release-versions.json"
+        git show "${TAG}:.github/versions.json" > "$TAG_VERSIONS_JSON" 2>/dev/null || rm -f "$TAG_VERSIONS_JSON"
+        update_docs "$TAG_VERSIONS_JSON"
+        if git diff --quiet; then
+            log "Docs on main already match $VERSION"
+            git checkout main
+            git branch -D "$DOCS_BRANCH"
+        else
+            git add -u -- pyproject.toml docs
+            git commit -s -S -m "Update doc stable version to $VERSION"
+            DOCS_PR=true
+            if $NO_PUSH; then
+                log "Skipping $DOCS_BRANCH push"
+            else
+                log "Pushing $DOCS_BRANCH to $REMOTE..."
+                git push "$REMOTE" "$DOCS_BRANCH"
+            fi
+        fi
+    else
+        log "Docs on main already at ${MAIN_DOC_VERSION:-unset}; not updating for $VERSION"
     fi
 fi
 
@@ -291,8 +380,15 @@ EOF
         --title "Release $TAG" \
         --generate-notes
 
-    log "Triggering doc version sync workflow..."
-    gh workflow run sync-doc-version.yml --repo "$REPO_SLUG"
+    if $DOCS_PR; then
+        log "Creating PR from $DOCS_BRANCH to main..."
+        gh pr create \
+            --repo "$REPO_SLUG" \
+            --base main \
+            --head "$DOCS_BRANCH" \
+            --title "Update doc stable version to ${VERSION}" \
+            --body "Update the stable install metadata in the docs on \`main\` to the \`${TAG}\` hotfix release, using \`devtools/update-doc-versions.sh\` with the tag's \`.github/versions.json\`. Opened by \`finish-release.sh\`. Merging rebuilds \`/en/latest/\`; \`/en/stable/\` is built from the tag."
+    fi
 fi
 
 # --- switch back to main ------------------------------------------------------
@@ -305,12 +401,11 @@ if ! $NO_PR && ! $DRY_RUN; then
     log "Next steps:"
     log "  1. Wait for the publish workflow (triggered by the GitHub Release)"
     if $IS_HOTFIX; then
-        log "  2. Merge the doc version sync PR once CI passes"
-        log "     Docs will rebuild automatically when the PR merges"
+        if $DOCS_PR; then
+            log "  2. Merge the docs PR from $DOCS_BRANCH once CI passes"
+        fi
     else
         log "  2. Merge the adopt PR from $ADOPT_BRANCH once CI passes"
         log "     Use 'Create a merge commit' (not squash) to preserve release branch history"
-        log "  3. Merge the doc version sync PR once CI passes"
-        log "     Docs will rebuild automatically when the PR merges"
     fi
 fi

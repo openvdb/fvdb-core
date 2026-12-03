@@ -59,8 +59,9 @@ author = "Contributors to the OpenVDB Project"
 # "Installation from pre-built wheels" examples. They intentionally lag the
 # in-development versions in .github/versions.json (which drive the nightly
 # install examples) while main targets the next release.
-# Updated automatically by devtools/update-doc-versions.sh when a release is
-# published (see .github/workflows/sync-doc-version.yml).
+# Updated by devtools/update-doc-versions.sh: start-release.sh snapshots them
+# on the release branch (reaching main via the adopt merge), and
+# finish-release.sh opens a PR on main for hotfixes.
 fvdb_core_stable_version = "0.7.0"
 fvdb_core_stable_torch_version = "2.13.0"
 fvdb_core_stable_cuda_versions = ["13.0", "13.2"]

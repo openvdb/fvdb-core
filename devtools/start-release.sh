@@ -112,6 +112,27 @@ previous_patch_tag() {
     echo "v${major}.${minor}.$((patch - 1))"
 }
 
+# Snapshot the release into the docs: fvdb_core_stable_version plus, when the
+# branch has .github/versions.json, the released torch/CUDA/Python versions and
+# the removal of this minor version's pre-release marker. Doing this on the
+# release branch means the tag (which Read the Docs builds /en/stable/ from)
+# already carries the right install commands, and the adopt merge carries them
+# to main.
+update_docs() {
+    local script="$1"
+    local args=("$VERSION")
+    if [[ -f "$REPO_ROOT/.github/versions.json" ]]; then
+        args+=(--versions-json "$REPO_ROOT/.github/versions.json")
+    fi
+    "$script" "${args[@]}"
+}
+
+# Stage the files that set_version and update-doc-versions.sh may change.
+# Tracked files only, so stray untracked files under docs/ are never added.
+stage_version_files() {
+    git add -u -- pyproject.toml docs
+}
+
 # --- argument parsing ---------------------------------------------------------
 VERSION=""
 while [[ $# -gt 0 ]]; do
@@ -199,12 +220,11 @@ if $IS_HOTFIX; then
         fi
 
         if [[ -x "$_HOTFIX_TMPDIR/update-doc-versions.sh" ]]; then
-            "$_HOTFIX_TMPDIR/update-doc-versions.sh" "$VERSION"
+            update_docs "$_HOTFIX_TMPDIR/update-doc-versions.sh"
         fi
 
         if ! git diff --quiet || ! git diff --cached --quiet; then
-            git add pyproject.toml
-            [[ -f docs/conf.py ]] && git add docs/conf.py
+            stage_version_files
             git commit -s -S -m "Set version to $VERSION for hotfix release"
         fi
     fi
@@ -271,11 +291,10 @@ if ! $DRY_RUN; then
         log "Version already set to $VERSION on $RELEASE_BRANCH"
     fi
 
-    "$SCRIPT_DIR/update-doc-versions.sh" "$VERSION"
+    update_docs "$SCRIPT_DIR/update-doc-versions.sh"
 
     if ! git diff --quiet || ! git diff --cached --quiet; then
-        git add pyproject.toml
-        [[ -f docs/conf.py ]] && git add docs/conf.py
+        stage_version_files
         git commit -s -S -m "Set version to $VERSION for release"
     fi
 fi
