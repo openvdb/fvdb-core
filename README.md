@@ -117,7 +117,7 @@ pip install -r env/build_requirements.txt
 > [!NOTE]
 > As mentioned in the [installation documentation,](https://fvdb-core.readthedocs.io/latest/installation.html) if your goal is not ongoing development but just to produce a custom installable wheel rather than an interactive development environment, use [`docker/build_wheel.py`](docker/build_wheel.py) instead. It runs the same build recipe as our publish workflows inside a Docker container (no GPU required on the host) and copies the finished wheel to `./dist/`:
 ```shell
-./docker/build_wheel.py --python 3.12 --cuda 13.0 --cuda-arch-list native
+./docker/build_wheel.py --python 3.12 --cuda 13.2 --cuda-arch-list native
 ```
 > Run `./docker/build_wheel.py --help` for all options; defaults come from [`.github/versions.json`](.github/versions.json). To build wheels for several Python versions, pass a list such as `--python 3.11,3.12,3.13`; the CUDA library is compiled once and shared by every wheel.
 

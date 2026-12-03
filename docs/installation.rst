@@ -28,11 +28,17 @@ The following is a matrix of the versions of software that we :ref:`test and dis
      - Python Version
      - CUDA Version
      - Vulkan Version (only for visualization)
-   * - 0.7
+   * - 0.8 (pre-release, nightly wheels only)
      - Linux Only
      - |torch_full_version|
      - |python_range|
      - |cuda_versions|
+     - 1.3.275.0
+   * - 0.7
+     - Linux Only
+     - 2.14.1
+     - 3.10 - 3.15
+     - 13.0, 13.2
      - 1.3.275.0
    * - 0.6
      - Linux Only
@@ -141,12 +147,12 @@ Build a wheel with the default versions (recorded in ``.github/versions.json``):
 
    ./docker/build_wheel.py
 
-Or pick specific versions — for example Python 3.11, PyTorch 2.11.0, with CUDA 13.0, targeting
+Or pick specific versions — for example Python 3.11, PyTorch 2.14.1, with CUDA 13.2, targeting
 only the GPU architecture present on this machine:
 
 .. code-block:: bash
 
-   ./docker/build_wheel.py --python 3.11 --torch 2.11.0 --cuda 13.0 --cuda-arch-list native
+   ./docker/build_wheel.py --python 3.11 --torch 2.14.1 --cuda 13.2 --cuda-arch-list native
 
 ``--python`` also takes a comma-separated list, such as ``--python 3.11,3.12,3.13``. The script
 then compiles the CUDA library once and builds one wheel per Python version, which is much faster
@@ -158,7 +164,7 @@ PyTorch publishes on `download.pytorch.org <https://download.pytorch.org/whl/>`_
 <https://pytorch.org/get-started/locally/>`_). Before starting the Docker build,
 the script consults that package index and exits early with the list of
 available alternatives if no PyTorch wheel exists for the requested
-combination — for example, requesting ``--torch 2.14.1 --cuda 12.8`` will
+combination — for example, requesting ``--torch 2.15.0 --cuda 12.8`` will
 report the PyTorch versions actually published for CUDA 12.8. If the index
 cannot be reached (for example, when building offline), the check is skipped
 with a warning and an invalid combination will instead fail during the build's
@@ -166,11 +172,11 @@ dependency-installation step.
 
 Run ``./docker/build_wheel.py --help`` for all options. The resulting wheel
 carries a ``+pt<torch>.cu<cuda>`` local version suffix (for example
-``+pt211.cu130``) and must be installed alongside the matching PyTorch build:
+``+pt215.cu132``) and must be installed alongside the matching PyTorch build:
 
 .. parsed-literal::
 
-   pip install torch==\ |torch_full_version| --extra-index-url https://download.pytorch.org/whl/|cu130_tag|
+   pip install torch==\ |torch_full_version| --extra-index-url https://download.pytorch.org/whl/|cu132_tag|
    pip install dist/fvdb_core-\*.whl
 
 
@@ -181,7 +187,7 @@ Wheels are built from the latest ``main`` branch and published on a nightly basi
 Each nightly version is anchored to the next upcoming release recorded in
 ``pyproject.toml`` (currently |fvdb_core_nightly_base|) and carries a date
 stamp plus PyTorch/CUDA build identifiers, for example
-|fvdb_core_nightly_base|\ .dev20260428+pt\ |torch_short|\ .\ |cu130_tag|.
+|fvdb_core_nightly_base|\ .dev20260428+pt\ |torch_short|\ .\ |cu134_tag|.
 
 Under PEP 440 ordering, each nightly sorts between the in-development version
 on ``main`` and the corresponding final release, so passing ``--pre`` together
@@ -192,27 +198,27 @@ ships, then prefer the final release once it is tagged.
 
 .. parsed-literal::
 
-    pip install --pre fvdb-core --extra-index-url="https://d36m13axqqhiit.cloudfront.net/simple-nightly" torch==\ |torch_full_version| --extra-index-url https://download.pytorch.org/whl/|cu130_tag|
+    pip install --pre fvdb-core --extra-index-url="https://d36m13axqqhiit.cloudfront.net/simple-nightly" torch==\ |torch_full_version| --extra-index-url https://download.pytorch.org/whl/|cu134_tag|
 
 .. note::
 
     The nightly index hosts wheels for every supported PyTorch/CUDA combination
     in a single project listing. Without an explicit local-version pin, ``pip``
-    selects the highest local version, which today is the CUDA |cu132_ver| build.
-    To target a different build (for example, CUDA |cu130_ver|) or pin a specific
+    selects the highest local version, which today is the CUDA |cu134_ver| build.
+    To target a different build (for example, CUDA |cu132_ver|) or pin a specific
     date for reproducibility, use one of the explicit commands below.
+
+.. rubric:: PyTorch |torch_full_version| + CUDA |cu134_ver|
+
+.. parsed-literal::
+
+    pip install fvdb-core==\ |fvdb_core_nightly_base|\ .dev20260428+pt\ |torch_short|\ .\ |cu134_tag| --extra-index-url="https://d36m13axqqhiit.cloudfront.net/simple-nightly" torch==\ |torch_full_version| --extra-index-url https://download.pytorch.org/whl/|cu134_tag|
 
 .. rubric:: PyTorch |torch_full_version| + CUDA |cu132_ver|
 
 .. parsed-literal::
 
     pip install fvdb-core==\ |fvdb_core_nightly_base|\ .dev20260428+pt\ |torch_short|\ .\ |cu132_tag| --extra-index-url="https://d36m13axqqhiit.cloudfront.net/simple-nightly" torch==\ |torch_full_version| --extra-index-url https://download.pytorch.org/whl/|cu132_tag|
-
-.. rubric:: PyTorch |torch_full_version| + CUDA |cu130_ver|
-
-.. parsed-literal::
-
-    pip install fvdb-core==\ |fvdb_core_nightly_base|\ .dev20260428+pt\ |torch_short|\ .\ |cu130_tag| --extra-index-url="https://d36m13axqqhiit.cloudfront.net/simple-nightly" torch==\ |torch_full_version| --extra-index-url https://download.pytorch.org/whl/|cu130_tag|
 
 To list all available nightly versions:
 
@@ -240,7 +246,7 @@ Notes on Testing, Compatibility, and Distribution
 --------------------------------------------------
 An fvdb-core minor release is tested against the current stable minor version of PyTorch at the time of release and the latest two minor versions of CUDA compatible with that release from `PyTorch's release compatibility matrix <https://github.com/pytorch/pytorch/blob/main/RELEASE.md#release-compatibility-matrix>`_. fvdb-core minor releases will be distributed as a set of wheels built across a matrix of that same current, stable version of PyTorch; the latest two CUDA versions supported by the stable PyTorch version; and all Python minor versions supported by the stable PyTorch version\ [*]_. Any fvdb-core patch releases made for that minor version will maintain the same compatibility as the minor release.
 
-Additionally, we test fvdb-core (on a weekly schedule) with the oldest PyTorch version that supports the lowest CUDA version which our 'stable PyTorch's latest two CUDA versions' policy above would imply.  For example, by PyTorch's matrix, for 2.14, the latest two supported CUDA versions are 13.2 and 13.0 and the lowest PyTorch version to have support for CUDA 13.0 is PyTorch 2.9.
+Additionally, we test fvdb-core (on a weekly schedule) with the oldest PyTorch version that supports the lowest CUDA version which our 'stable PyTorch's latest two CUDA versions' policy above would imply.  For example, by PyTorch's matrix, for 2.15, the latest two supported CUDA versions are 13.4 (listed as experimental) and 13.2, and the lowest PyTorch version to publish wheels for CUDA 13.2 is PyTorch 2.12 (where 13.2 was listed as experimental).
 
 Inside of the version ranges of our testing regime, the maintainers will review submitted fixes and work to fix reported issues. However, for compatibility issues outside that range, the maintainers will endeavor to assist but may not be able to resolve issues outside this scope. Generally, fixes and new features are targeted for the current in-development minor release and compatibility range.
 

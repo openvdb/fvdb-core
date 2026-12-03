@@ -3,7 +3,7 @@ channels:
   - conda-forge
   - nodefaults
 dependencies:
-  - blas=*=mkl
+  - libblas=*=*mkl
   - ca-certificates
   - certifi
   - cuda-version=13.4
@@ -26,7 +26,7 @@ dependencies:
   - python=3.12
   # The build string labels this metapackage only. cuda-version selects the
   # CUDA build of pytorch itself.
-  - pytorch-gpu=2.14.1=cuda134*
+  - pytorch-gpu=2.15.0=cuda134*
   - tensorboard
   - tqdm
   ## 3dgs
