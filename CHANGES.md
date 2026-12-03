@@ -8,6 +8,8 @@ fVDB Version History
   publishes PyTorch 2.15 for.
 - **Breaking:** Python 3.10 and CUDA 13.0 are no longer supported, following PyTorch 2.15. The weekly compatibility
   test now runs the oldest PyTorch with CUDA 13.2 wheels, PyTorch 2.12, in place of PyTorch 2.9 with CUDA 13.0.
+- **CUDA architectures** Release wheels now ship SASS only (no `+PTX` for 12.0), matching PyTorch 2.15's release
+  wheels; nightly wheels keep `12.0+PTX`, as PyTorch's nightlies do.
 - **Breaking (C++):** Removed the deprecated `TorchDeviceBuffer` and `TorchStorageResource`. PrivateUse1
   (multi-GPU) grid storage now lives in a new `UnifiedGridBuffer` over `TorchUnifiedResource`, which
   NanoVDB 14.0's `DistributedPointsToGrid` requires as its output buffer. `GridStorage` holds it as a third

@@ -6,8 +6,10 @@
     },
     "default": "13.2",
     "conda_override": "13.4",
-    "arch_list_pr": "8.6+PTX",
-    "arch_list_publish": "7.5;8.0;8.6;9.0;10.0;12.0+PTX"
+    "arch_list_comment": "Follows PyTorch: release wheels ship SASS only and nightlies add PTX for 12.0 (see build_env_setup.py in pytorch/pytorch). PR CI runs on sm_86/sm_89 GPUs, which both run 8.6 SASS.",
+    "arch_list_pr": "8.6",
+    "arch_list_publish": "7.5;8.0;8.6;9.0;10.0;12.0",
+    "arch_list_nightly": "7.5;8.0;8.6;9.0;10.0;12.0+PTX"
   },
   "python": {
     "matrix": ["3.11", "3.12", "3.13", "3.14", "3.15"],

@@ -46,6 +46,8 @@ on:
         value: ${{ jobs.load.outputs.cuda-arch-pr }}
       cuda-arch-publish:
         value: ${{ jobs.load.outputs.cuda-arch-publish }}
+      cuda-arch-nightly:
+        value: ${{ jobs.load.outputs.cuda-arch-nightly }}
       cuda-patch-map:
         value: ${{ jobs.load.outputs.cuda-patch-map }}
       docker-os-rocky:
@@ -106,6 +108,7 @@ jobs:
       cuda-conda-override: ${{ steps.parse.outputs.cuda-conda-override }}
       cuda-arch-pr: ${{ steps.parse.outputs.cuda-arch-pr }}
       cuda-arch-publish: ${{ steps.parse.outputs.cuda-arch-publish }}
+      cuda-arch-nightly: ${{ steps.parse.outputs.cuda-arch-nightly }}
       cuda-patch-map: ${{ steps.parse.outputs.cuda-patch-map }}
       docker-os-rocky: ${{ steps.parse.outputs.docker-os-rocky }}
       docker-os-ubuntu: ${{ steps.parse.outputs.docker-os-ubuntu }}
@@ -163,6 +166,7 @@ jobs:
             echo "cuda-conda-override=$(jq -r '.cuda.conda_override' $CFG)"
             echo "cuda-arch-pr=$(jq -r '.cuda.arch_list_pr' $CFG)"
             echo "cuda-arch-publish=$(jq -r '.cuda.arch_list_publish' $CFG)"
+            echo "cuda-arch-nightly=$(jq -r '.cuda.arch_list_nightly' $CFG)"
             echo "cuda-patch-map=$(jq -c '[.cuda.versions | to_entries[] | {key: .key, value: .value.patch}] | from_entries' $CFG)"
             echo "docker-os-rocky=$(jq -r '.docker_os.rocky' $CFG)"
             echo "docker-os-ubuntu=$(jq -r '.docker_os.ubuntu' $CFG)"
