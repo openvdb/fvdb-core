@@ -32,6 +32,14 @@ Options:
                         into the stable-release block in docs/conf.py and drop
                         the pre-release marker for this minor version from
                         docs/installation.rst
+  --release-metadata DIR
+                        Like --versions-json, but read fvdb-core's
+                        .github/versions.json from the fvdb-core checkout at
+                        DIR, at the first of v<version>, release/vX.Y,
+                        upstream/release/vX.Y or origin/release/vX.Y that
+                        exists. Use this from other repos (e.g.
+                        fvdb-reality-capture), whose own versions.json does
+                        not describe the fvdb-core release
   --dry-run             Print what would change without modifying files
   -h, --help            Show this help message
 EOF
@@ -45,6 +53,7 @@ warn() { echo "WARNING: $*" >&2; }
 # --- argument parsing ---------------------------------------------------------
 VERSION=""
 VERSIONS_JSON=""
+RELEASE_METADATA=""
 DRY_RUN=false
 
 while [[ $# -gt 0 ]]; do
@@ -52,6 +61,9 @@ while [[ $# -gt 0 ]]; do
         --versions-json)
             [[ $# -ge 2 ]] || die "--versions-json requires a path argument"
             VERSIONS_JSON="$2"; shift 2 ;;
+        --release-metadata)
+            [[ $# -ge 2 ]] || die "--release-metadata requires a directory argument"
+            RELEASE_METADATA="$2"; shift 2 ;;
         --dry-run)  DRY_RUN=true; shift ;;
         -h|--help)  usage; exit 0 ;;
         -*)         die "unknown option: $1" ;;
@@ -64,6 +76,33 @@ done
 
 [[ -n "$VERSION" ]] || { usage; die "fvdb-core-version argument is required"; }
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version must be MAJOR.MINOR.PATCH (got: $VERSION)"
+[[ -z "$VERSIONS_JSON" || -z "$RELEASE_METADATA" ]] \
+    || die "--versions-json and --release-metadata are mutually exclusive"
+
+# --- resolve fvdb-core's release metadata -------------------------------------
+if [[ -n "$RELEASE_METADATA" ]]; then
+    git -C "$RELEASE_METADATA" rev-parse --git-dir >/dev/null 2>&1 \
+        || die "--release-metadata: $RELEASE_METADATA is not a git checkout"
+    _RELEASE_BRANCH="release/v${VERSION%.*}"
+    _METADATA_REF=""
+    for _ref in "v${VERSION}" "$_RELEASE_BRANCH" "upstream/$_RELEASE_BRANCH" "origin/$_RELEASE_BRANCH"; do
+        if git -C "$RELEASE_METADATA" cat-file -e "${_ref}:.github/versions.json" 2>/dev/null; then
+            _METADATA_REF="$_ref"
+            break
+        fi
+    done
+    [[ -n "$_METADATA_REF" ]] \
+        || die "no v${VERSION} tag or ${_RELEASE_BRANCH} branch with .github/versions.json in $RELEASE_METADATA; fetch fvdb-core first"
+    _METADATA_TMP="$(mktemp)"
+    trap 'rm -f "$_METADATA_TMP"' EXIT
+    git -C "$RELEASE_METADATA" show "${_METADATA_REF}:.github/versions.json" > "$_METADATA_TMP"
+    if grep -q '"full_version"' "$_METADATA_TMP"; then
+        log "Reading fvdb-core release metadata from ${_METADATA_REF}:.github/versions.json"
+        VERSIONS_JSON="$_METADATA_TMP"
+    else
+        warn "${_METADATA_REF}:.github/versions.json has no torch versions (skipping snapshot)"
+    fi
+fi
 
 # --- update docs/conf.py -----------------------------------------------------
 CONF_PY="$REPO_ROOT/docs/conf.py"

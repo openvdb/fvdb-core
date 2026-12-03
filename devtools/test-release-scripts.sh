@@ -73,6 +73,11 @@ get_version() {
     grep '^version = ' pyproject.toml | sed 's/^version = "\(.*\)"/\1/'
 }
 
+get_conf_var() {
+    local ref="$1" var="$2"
+    git show "${ref}:docs/conf.py" | grep "^${var} = " | sed "s/^${var} = //"
+}
+
 # --- setup: create a disposable test repo ------------------------------------
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
@@ -111,13 +116,35 @@ mkdir -p docs
 cat > docs/conf.py <<'CONFPY'
 project = "fVDB"
 fvdb_core_stable_version = "0.3.0"
+fvdb_core_stable_torch_version = "2.0.0"
+fvdb_core_stable_cuda_versions = ["12.8"]
+fvdb_core_stable_python_range = "3.10 - 3.12"
 rst_prolog = f"""\
 .. |fvdb_core_version_pt211_cu128| replace:: {fvdb_core_stable_version}+pt211.cu128
 .. |fvdb_core_version_pt211_cu130| replace:: {fvdb_core_stable_version}+pt211.cu130
 """
 CONFPY
 
-git add pyproject.toml docs/conf.py
+cat > docs/installation.rst <<'RST'
+   * - 0.4 (pre-release, nightly wheels only)
+     - Linux Only
+   * - 0.3
+     - Linux Only
+RST
+
+mkdir -p .github
+cat > .github/versions.json <<'JSON'
+{
+  "cuda": { "versions": { "12.8": {}, "13.0": {} } },
+  "python": { "matrix": ["3.10", "3.11", "3.12", "3.13"] },
+  "torch": { "version": "2.1", "full_version": "2.1.0" }
+}
+JSON
+
+# An untracked file under docs/ must never be swept into a release commit.
+touch docs/untracked.tmp
+
+git add pyproject.toml docs/conf.py docs/installation.rst .github/versions.json
 git commit -s -m "Initial commit" >/dev/null 2>&1
 git tag v0.3.0
 git push origin main >/dev/null 2>&1
@@ -169,6 +196,15 @@ assert_eq "release branch version is 0.4.0" "0.4.0" "$RELEASE_VERSION"
 
 RELEASE_DOC_VERSION="$(grep '^fvdb_core_stable_version = ' docs/conf.py | sed 's/^fvdb_core_stable_version = "\(.*\)"/\1/')"
 assert_eq "release branch docs/conf.py updated to 0.4.0" "0.4.0" "$RELEASE_DOC_VERSION"
+assert_eq "release branch docs torch snapshot" '"2.1.0"' "$(get_conf_var release/v0.4 fvdb_core_stable_torch_version)"
+assert_eq "release branch docs cuda snapshot" '["12.8", "13.0"]' "$(get_conf_var release/v0.4 fvdb_core_stable_cuda_versions)"
+assert_eq "release branch docs python snapshot" '"3.10 - 3.13"' "$(get_conf_var release/v0.4 fvdb_core_stable_python_range)"
+assert_eq "release branch drops 0.4 pre-release marker" "0" \
+    "$(git show release/v0.4:docs/installation.rst | grep -c 'pre-release' || true)"
+assert_eq "main keeps 0.4 pre-release marker" "1" \
+    "$(git show main:docs/installation.rst | grep -c '0.4 (pre-release' || true)"
+assert_eq "untracked docs file not committed" "" \
+    "$(git ls-tree --name-only release/v0.4 docs/untracked.tmp)"
 
 RELEASE_LOG="$(git log -1 --format='%B' release/v0.4)"
 assert_contains "release commit has DCO sign-off" "$RELEASE_LOG" "Signed-off-by:"
@@ -177,6 +213,42 @@ MAIN_LOG="$(git log -1 --format='%B' main)"
 assert_contains "main bump commit has DCO sign-off" "$MAIN_LOG" "Signed-off-by:"
 
 git checkout main >/dev/null 2>&1
+
+echo ""
+echo "============================================="
+echo " Test: update-doc-versions.sh --release-metadata from another repo"
+echo "============================================="
+
+# Mimic fvdb-reality-capture: its own versions.json has no torch block, so the
+# released torch/CUDA/Python versions must come from the fvdb-core checkout.
+OTHER_REPO="$TMPDIR/other"
+mkdir -p "$OTHER_REPO/docs" "$OTHER_REPO/.github"
+(
+    cd "$OTHER_REPO"
+    git init -q
+    git config user.name "Test User"
+    git config user.email "test@example.com"
+    printf '[project]\nname = "other"\nversion = "0.4.0"\n' > pyproject.toml
+    cat > docs/conf.py <<'CONFPY'
+fvdb_core_stable_version = "0.3.0"
+fvdb_core_stable_torch_version = "2.0.0"
+fvdb_core_stable_cuda_versions = ["12.8"]
+fvdb_core_stable_python_range = "3.10 - 3.12"
+CONFPY
+    echo '{ "aws": {} }' > .github/versions.json
+    git add -A && git commit -q -m "init"
+)
+OTHER_OUTPUT="$(cd "$OTHER_REPO" && "$UPDATE_DOC_VERSIONS" 0.4.0 --release-metadata "$WORK_REPO" 2>&1)"
+assert_contains "release-metadata names the core ref" "$OTHER_OUTPUT" "release/v0.4:.github/versions.json"
+assert_eq "other repo gets core's torch" '"2.1.0"' \
+    "$(grep '^fvdb_core_stable_torch_version = ' "$OTHER_REPO/docs/conf.py" | sed 's/^[^=]*= //')"
+assert_eq "other repo gets core's cuda list" '["12.8", "13.0"]' \
+    "$(grep '^fvdb_core_stable_cuda_versions = ' "$OTHER_REPO/docs/conf.py" | sed 's/^[^=]*= //')"
+if (cd "$OTHER_REPO" && "$UPDATE_DOC_VERSIONS" 0.9.0 --release-metadata "$WORK_REPO" >/dev/null 2>&1); then
+    fail "release-metadata should fail without a matching core tag or branch"
+else
+    pass "release-metadata fails without a matching core tag or branch"
+fi
 
 echo ""
 echo "============================================="
@@ -285,6 +357,37 @@ FDRY_OUTPUT="$("$FINISH_RELEASE" 0.4.0 --dry-run 2>&1)"
 assert_contains "finish dry-run mentions tag" "$FDRY_OUTPUT" "v0.4.0"
 assert_contains "finish dry-run mentions release branch" "$FDRY_OUTPUT" "release/v0.4"
 assert_contains "finish dry-run mentions adopt branch" "$FDRY_OUTPUT" "adopt/v0.4"
+
+echo ""
+echo "============================================="
+echo " Test: finish-release.sh rejects stale release-branch docs"
+echo "============================================="
+
+SAVED_RELEASE_STALE="$(git rev-parse release/v0.4)"
+git checkout release/v0.4 >/dev/null 2>&1
+sed -i 's/"full_version": "2.1.0"/"full_version": "2.1.1"/' .github/versions.json
+git commit -s -am "Bump torch without updating docs" >/dev/null 2>&1
+git checkout main >/dev/null 2>&1
+
+set +e
+STALE_OUTPUT="$("$FINISH_RELEASE" 0.4.0 --no-push --no-pr 2>&1)"
+STALE_EXIT=$?
+set -e
+if [[ $STALE_EXIT -ne 0 ]]; then
+    pass "finish-release fails on stale docs"
+else
+    fail "finish-release should fail when release-branch docs are stale"
+fi
+assert_contains "stale-docs error names docs/conf.py" "$STALE_OUTPUT" "docs/conf.py"
+if git rev-parse v0.4.0 >/dev/null 2>&1; then
+    fail "no tag should be created when docs are stale"
+else
+    pass "no tag created when docs are stale"
+fi
+assert_eq "working tree clean after stale-docs failure" "" "$(git status --porcelain --untracked-files=no)"
+assert_eq "back on main after stale-docs failure" "main" "$(git rev-parse --abbrev-ref HEAD)"
+
+git branch -f release/v0.4 "$SAVED_RELEASE_STALE"
 
 echo ""
 echo "============================================="
@@ -448,6 +551,17 @@ assert_eq "on main after hotfix finish" "main" "$CURRENT_AFTER_HFINISH"
 
 assert_no_branch "no adopt branch for hotfix" "adopt/v0.4.1"
 
+assert_branch_exists "hotfix docs branch exists" "docs/stable-version-0.4.1"
+assert_eq "hotfix docs branch sets stable version" '"0.4.1"' \
+    "$(get_conf_var docs/stable-version-0.4.1 fvdb_core_stable_version)"
+assert_eq "hotfix docs branch snapshots torch" '"2.1.0"' \
+    "$(get_conf_var docs/stable-version-0.4.1 fvdb_core_stable_torch_version)"
+assert_eq "hotfix docs branch is one commit on main" "1" \
+    "$(git rev-list --count main..docs/stable-version-0.4.1)"
+assert_eq "hotfix docs branch keeps main's version" "0.5.0.dev0" \
+    "$(git show docs/stable-version-0.4.1:pyproject.toml | grep '^version = ' | sed 's/^version = "\(.*\)"/\1/')"
+git branch -D docs/stable-version-0.4.1 >/dev/null 2>&1
+
 git checkout release/v0.4 >/dev/null 2>&1
 RELEASE_VERSION_AFTER_HOTFIX="$(get_version)"
 assert_eq "release branch still at 0.4.1 after hotfix finish" "0.4.1" "$RELEASE_VERSION_AFTER_HOTFIX"
@@ -480,6 +594,20 @@ HOTFIX2_VERSION="$(get_version)"
 assert_eq "release branch version is 0.4.2" "0.4.2" "$HOTFIX2_VERSION"
 
 git checkout main >/dev/null 2>&1
+
+echo ""
+echo "============================================="
+echo " Test: hotfix of an older series leaves main's docs alone"
+echo "============================================="
+
+# Simulate main's docs already showing a newer release.
+sed -i 's/^fvdb_core_stable_version = ".*"/fvdb_core_stable_version = "0.9.0"/' docs/conf.py
+git commit -s -am "Docs at 0.9.0" >/dev/null 2>&1
+
+HFINISH2_OUTPUT="$("$FINISH_RELEASE" 0.4.2 --no-push --no-pr 2>&1)"
+assert_tag_exists "tag v0.4.2 exists" "v0.4.2"
+assert_no_branch "no docs branch for older-series hotfix" "docs/stable-version-0.4.2"
+assert_contains "older-series hotfix explains skipped docs update" "$HFINISH2_OUTPUT" "not updating"
 
 # --- summary ------------------------------------------------------------------
 echo ""
