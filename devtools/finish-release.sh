@@ -107,13 +107,11 @@ version_gt() {
     [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
 }
 
-# Run update-doc-versions.sh for this release against the working tree,
-# reading the released torch/CUDA/Python versions from $1 if it exists.
+# Run update-doc-versions.sh for this release against the working tree. The
+# torch/CUDA/Python versions come from the fvdb-core checkout this script lives
+# in (its v<version> tag, else its release branch), also for other repos.
 update_docs() {
-    local versions_json="$1"
-    local args=("$VERSION")
-    [[ -f "$versions_json" ]] && args+=(--versions-json "$versions_json")
-    "$DOC_SCRIPT" "${args[@]}"
+    "$DOC_SCRIPT" "$VERSION" --release-metadata "$CORE_ROOT"
 }
 
 # --- argument parsing ---------------------------------------------------------
@@ -154,6 +152,7 @@ fi
 # The checkouts below replace the working tree, and the release branch may
 # carry an older update-doc-versions.sh (or none), so run a saved copy.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CORE_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 _FINISH_TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$_FINISH_TMPDIR"' EXIT
 DOC_SCRIPT="$_FINISH_TMPDIR/update-doc-versions.sh"
@@ -235,7 +234,7 @@ run git checkout "$RELEASE_BRANCH"
 # --- verify the docs on the release branch are up to date ---------------------
 log "Checking docs on $RELEASE_BRANCH match the $VERSION release..."
 if ! $DRY_RUN; then
-    update_docs "$REPO_ROOT/.github/versions.json" >/dev/null
+    update_docs >/dev/null
     if ! git diff --quiet; then
         STALE_FILES="$(git diff --name-only | tr '\n' ' ')"
         git checkout -- .
@@ -291,9 +290,7 @@ if $IS_HOTFIX && ! $DRY_RUN; then
     if git cat-file -e main:docs/conf.py 2>/dev/null && version_gt "$VERSION" "$MAIN_DOC_VERSION"; then
         log "Creating $DOCS_BRANCH from main (docs at ${MAIN_DOC_VERSION:-unset})..."
         git checkout -b "$DOCS_BRANCH" main
-        TAG_VERSIONS_JSON="$_FINISH_TMPDIR/release-versions.json"
-        git show "${TAG}:.github/versions.json" > "$TAG_VERSIONS_JSON" 2>/dev/null || rm -f "$TAG_VERSIONS_JSON"
-        update_docs "$TAG_VERSIONS_JSON"
+        update_docs
         if git diff --quiet; then
             log "Docs on main already match $VERSION"
             git checkout main

@@ -240,6 +240,12 @@ cd /path/to/fvdb-reality-capture
 /path/to/fvdb-core/devtools/start-release.sh 0.4.0
 ```
 
+The released PyTorch/CUDA/Python versions written into the docs describe the
+fvdb-core release, so the scripts always read them from the fvdb-core
+checkout they live in: its `v0.4.0` tag if present, else its
+`release/v0.4` branch (local, `upstream/` or `origin/`). Start and finish
+fvdb-core first and keep that checkout fetched.
+
 ## Automated Release Validation
 
 Both fvdb-core and fvdb-reality-capture have `publish.yml` workflows that

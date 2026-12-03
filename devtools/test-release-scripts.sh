@@ -216,6 +216,42 @@ git checkout main >/dev/null 2>&1
 
 echo ""
 echo "============================================="
+echo " Test: update-doc-versions.sh --release-metadata from another repo"
+echo "============================================="
+
+# Mimic fvdb-reality-capture: its own versions.json has no torch block, so the
+# released torch/CUDA/Python versions must come from the fvdb-core checkout.
+OTHER_REPO="$TMPDIR/other"
+mkdir -p "$OTHER_REPO/docs" "$OTHER_REPO/.github"
+(
+    cd "$OTHER_REPO"
+    git init -q
+    git config user.name "Test User"
+    git config user.email "test@example.com"
+    printf '[project]\nname = "other"\nversion = "0.4.0"\n' > pyproject.toml
+    cat > docs/conf.py <<'CONFPY'
+fvdb_core_stable_version = "0.3.0"
+fvdb_core_stable_torch_version = "2.0.0"
+fvdb_core_stable_cuda_versions = ["12.8"]
+fvdb_core_stable_python_range = "3.10 - 3.12"
+CONFPY
+    echo '{ "aws": {} }' > .github/versions.json
+    git add -A && git commit -q -m "init"
+)
+OTHER_OUTPUT="$(cd "$OTHER_REPO" && "$UPDATE_DOC_VERSIONS" 0.4.0 --release-metadata "$WORK_REPO" 2>&1)"
+assert_contains "release-metadata names the core ref" "$OTHER_OUTPUT" "release/v0.4:.github/versions.json"
+assert_eq "other repo gets core's torch" '"2.1.0"' \
+    "$(grep '^fvdb_core_stable_torch_version = ' "$OTHER_REPO/docs/conf.py" | sed 's/^[^=]*= //')"
+assert_eq "other repo gets core's cuda list" '["12.8", "13.0"]' \
+    "$(grep '^fvdb_core_stable_cuda_versions = ' "$OTHER_REPO/docs/conf.py" | sed 's/^[^=]*= //')"
+if (cd "$OTHER_REPO" && "$UPDATE_DOC_VERSIONS" 0.9.0 --release-metadata "$WORK_REPO" >/dev/null 2>&1); then
+    fail "release-metadata should fail without a matching core tag or branch"
+else
+    pass "release-metadata fails without a matching core tag or branch"
+fi
+
+echo ""
+echo "============================================="
 echo " Test: start-release.sh is idempotent"
 echo "============================================="
 

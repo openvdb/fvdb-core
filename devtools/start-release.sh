@@ -13,6 +13,8 @@ set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" \
     || { echo "error: must be run from inside a git repository" >&2; exit 1; }
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CORE_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 # --- defaults ----------------------------------------------------------------
 REMOTE="upstream"
@@ -118,13 +120,13 @@ previous_patch_tag() {
 # release branch means the tag (which Read the Docs builds /en/stable/ from)
 # already carries the right install commands, and the adopt merge carries them
 # to main.
+#
+# The torch/CUDA/Python versions describe the fvdb-core release, so they are
+# always read from the fvdb-core checkout this script lives in -- also when
+# releasing another repo such as fvdb-reality-capture.
 update_docs() {
     local script="$1"
-    local args=("$VERSION")
-    if [[ -f "$REPO_ROOT/.github/versions.json" ]]; then
-        args+=(--versions-json "$REPO_ROOT/.github/versions.json")
-    fi
-    "$script" "${args[@]}"
+    "$script" "$VERSION" --release-metadata "$CORE_ROOT"
 }
 
 # Stage the files that set_version and update-doc-versions.sh may change.
@@ -197,8 +199,6 @@ if $IS_HOTFIX; then
             die "$RELEASE_BRANCH ($(git rev-parse --short "$RELEASE_BRANCH")) is not at $PREV_TAG ($(git rev-parse --short "${PREV_TAG}^{commit}")); the branch must match the previous release tag"
         fi
     fi
-
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
     # The release branch may predate devtools/ scripts, so save a copy of
     # companion scripts before the checkout replaces the working tree.
@@ -279,8 +279,6 @@ else
     log "Creating branch $RELEASE_BRANCH from main..."
     run git checkout -b "$RELEASE_BRANCH"
 fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if ! $DRY_RUN; then
     CURRENT_VER="$(get_version)"
