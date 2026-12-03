@@ -45,12 +45,10 @@ workload-specific and not cumulative.
   6x, and is 4-45x faster on batches of small grids. The new `dual_contour` meshes a whole batch of narrow-band SDFs
   with sharp-feature-preserving QEF vertices. **Breaking:** smoothing moves out of `reinitialize_sdf` and
   `rebuild_narrow_band` into the new `laplacian_smooth` (#670, #796, #875, #895).
-- **Dense grids:** repeated CUDA dense-grid construction is up to 1.9x faster at batch size 256 (#778).
 - **Gaussian splatting:** published projection, rasterization, and related kernels as a public API for downstream
   composition. Added fused L1 and L1 + SSIM losses. Tile intersection uses less temporary memory and its kernel is
   32% faster, and multi-GPU backward allocates full gradient buffers only for the cameras each GPU renders (#799,
   #816, #839, #876).
-- Added support for empty and trailing-empty `JaggedTensor` structures and validation for raw constructors (#812).
 
 **Contributors:** @swahtz, @matthewdcong, @harrism, @phapalova
 
