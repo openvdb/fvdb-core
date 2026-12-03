@@ -9,6 +9,8 @@ fVDB Version History
 - **Minimum tested and released versions** are now Python 3.11 and CUDA 13.2 (previously Python 3.10 and CUDA 13.0),
   following PyTorch 2.15. The weekly test against the oldest PyTorch now runs PyTorch 2.12 with CUDA 13.2, in place
   of PyTorch 2.9 with CUDA 13.0.
+- **Python 3.10** reached end of life in October 2026, so `requires-python` is now `>=3.11` and the Python 3.10
+  `StrEnum` fallback is removed.
 - **CUDA architectures** Release wheels now ship SASS only (no `+PTX` for 12.0), matching PyTorch 2.15's release
   wheels; nightly wheels keep `12.0+PTX`, as PyTorch's nightlies do.
 
