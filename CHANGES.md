@@ -3,11 +3,12 @@ fVDB Version History
 
 ## Version 0.8.0 - In Development
 
-- **PyTorch 2.15** fVDB updated to build, test and publish with PyTorch 2.15, CUDA 13.2/13.4 and Python 3.11-3.15
-  support. The conda development and test environments use CUDA 13.4, one of the two CUDA builds conda-forge
-  publishes PyTorch 2.15 for.
-- **Breaking:** Python 3.10 and CUDA 13.0 are no longer supported, following PyTorch 2.15. The weekly compatibility
-  test now runs the oldest PyTorch with CUDA 13.2 wheels, PyTorch 2.12, in place of PyTorch 2.9 with CUDA 13.0.
+- **PyTorch 2.15** fVDB is built, tested and published with PyTorch 2.15, CUDA 13.2/13.4 and Python 3.11-3.15.
+  The conda development and test environments use CUDA 13.4, one of the two CUDA builds conda-forge publishes
+  PyTorch 2.15 for.
+- **Minimum tested and released versions** are now Python 3.11 and CUDA 13.2 (previously Python 3.10 and CUDA 13.0),
+  following PyTorch 2.15. The weekly test against the oldest PyTorch now runs PyTorch 2.12 with CUDA 13.2, in place
+  of PyTorch 2.9 with CUDA 13.0.
 - **CUDA architectures** Release wheels now ship SASS only (no `+PTX` for 12.0), matching PyTorch 2.15's release
   wheels; nightly wheels keep `12.0+PTX`, as PyTorch's nightlies do.
 
