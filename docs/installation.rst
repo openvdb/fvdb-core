@@ -28,11 +28,17 @@ The following is a matrix of the versions of software that we :ref:`test and dis
      - Python Version
      - CUDA Version
      - Vulkan Version (only for visualization)
-   * - 0.7 (pre-release, nightly wheels only)
+   * - 0.8 (pre-release, nightly wheels only)
      - Linux Only
      - |torch_full_version|
      - |python_range|
      - |cuda_versions|
+     - 1.3.275.0
+   * - 0.7
+     - Linux Only
+     - 2.14.1
+     - 3.10 - 3.15
+     - 13.0, 13.2
      - 1.3.275.0
    * - 0.6
      - Linux Only
