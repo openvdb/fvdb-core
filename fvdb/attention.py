@@ -29,7 +29,8 @@ def _make_nested_view(jt: JaggedTensor) -> torch.Tensor:
     Returns:
         A nested tensor whose *i*-th component has shape ``(L_i, H, D)``.
     """
-    data = jt.jdata  # (Total, H, D)
+    # The view reads the flat buffer, so the data must be contiguous.
+    data = jt.jdata.contiguous()  # (Total, H, D)
     H = data.size(1)
     D = data.size(2)
     stride_L = H * D
@@ -83,6 +84,73 @@ def _make_nested_tensor(jt: JaggedTensor) -> torch.Tensor:
     return torch._nested_tensor_from_tensor_list(tensor_list)
 
 
+_HALF_DTYPES = (torch.float16, torch.bfloat16)
+_INT32_MAX = 2**31 - 1
+
+
+def _same_offsets(a: JaggedTensor, b: JaggedTensor) -> bool:
+    """True when two jagged tensors have the same sequence lengths.
+
+    Tensors made with :meth:`JaggedTensor.jagged_like` share one offsets buffer, which this
+    recognizes without reading the offsets. Only other pairs pay a device sync.
+    """
+    return _shares_offsets(a, b) or torch.equal(a.joffsets, b.joffsets)
+
+
+def _shares_offsets(a: JaggedTensor, b: JaggedTensor) -> bool:
+    """True when two jagged tensors use the same offsets buffer."""
+    oa, ob = a.joffsets, b.joffsets
+    return oa.data_ptr() == ob.data_ptr() and oa.shape == ob.shape
+
+
+def _global_varlen_available(query: JaggedTensor, key: JaggedTensor, value: JaggedTensor) -> bool:
+    """True when global attention can run on ``varlen_attn`` with the input dtype."""
+    q = query.jdata
+    if q.device.type != "cuda" or q.dtype not in _HALF_DTYPES:
+        return False
+    if key.jdata.dtype != q.dtype or value.jdata.dtype != q.dtype:
+        return False
+    if value.jdata.size(-1) != q.size(-1) or key.jdata.size(1) != q.size(1):
+        return False
+    if torch.cuda.get_device_capability(q.device)[0] < 8:
+        return False
+    try:
+        from torch.nn.attention.varlen import varlen_attn  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _global_varlen_attention(query: JaggedTensor, key: JaggedTensor, value: JaggedTensor, scale: float) -> JaggedTensor:
+    """Global attention with ``varlen_attn``. Query and key may have different sequence lengths.
+
+    Sequence lengths come from the host-side ``lshape`` and the output reuses the query's
+    offsets, so the call queues its kernels without waiting for the device.
+    """
+    from torch.nn.attention.varlen import varlen_attn
+
+    q_lens = cast(list[int], query.lshape)
+    k_lens = cast(list[int], key.lshape)
+    if sum(q_lens) == 0:
+        return query.jagged_like(value.jdata.new_empty((0, value.jdata.size(1), value.jdata.size(2))))
+    if max(sum(q_lens), sum(k_lens)) > _INT32_MAX:
+        raise ValueError("Token count exceeds the int32 range of cu_seqlens")
+
+    cu_q = query.joffsets.to(torch.int32)
+    cu_k = cu_q if _shares_offsets(query, key) else key.joffsets.to(torch.int32)
+    out = varlen_attn(
+        query.jdata.contiguous(),
+        key.jdata.contiguous(),
+        value.jdata.contiguous(),
+        cu_q,
+        cu_k,
+        max(q_lens),
+        max(k_lens),
+        scale=scale,
+    )
+    return query.jagged_like(cast(torch.Tensor, out))
+
+
 def scaled_dot_product_attention(
     query: JaggedTensor, key: JaggedTensor, value: JaggedTensor, scale: float
 ) -> JaggedTensor:
@@ -94,7 +162,11 @@ def scaled_dot_product_attention(
     PyTorch nested tensors, attention is computed, and the result is converted
     back to a :class:`JaggedTensor`.
 
-    The SDP backend (flash, memory-efficient, math, or cuDNN) is chosen
+    Float16 and bfloat16 inputs on SM80+ GPUs run ``torch.nn.attention.varlen.varlen_attn``
+    (PyTorch 2.11+) directly on the flat ``jdata`` buffers. This path makes no nested tensors
+    and does not wait for the device, so the host can keep queuing work.
+
+    Otherwise, the SDP backend (flash, memory-efficient, math, or cuDNN) is chosen
     automatically based on the context set by
     :func:`torch.nn.attention.sdpa_kernel`.  Each backend has different nested
     tensor requirements, so this function probes the actual backend selection
@@ -137,8 +209,11 @@ def scaled_dot_product_attention(
             f"query, key, and value must have the same batch size (num_tensors), "
             f"got {query.num_tensors}, {key.num_tensors}, {value.num_tensors}"
         )
-    if not torch.equal(key.joffsets, value.joffsets):
+    if not _same_offsets(key, value):
         raise ValueError("key and value must have matching sequence lengths (joffsets differ)")
+
+    if _global_varlen_available(query, key, value):
+        return _global_varlen_attention(query, key, value, scale)
 
     # Build zero-copy views first (cheap metadata, no data copy), then probe
     # which backend PyTorch will actually select for the given inputs.
