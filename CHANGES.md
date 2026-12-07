@@ -13,6 +13,8 @@ fVDB Version History
   `StrEnum` fallback is removed.
 - **CUDA architectures** Release wheels now ship SASS only (no `+PTX` for 12.0), matching PyTorch 2.15's release
   wheels; nightly wheels keep `12.0+PTX`, as PyTorch's nightlies do.
+- **CUTLASS** is now used unmodified. The `env/cutlass.patch` workaround for `cutlass/half.h` is removed, as the
+  CUDA 12.6 through 13.4 headers compile the unpatched code.
 
 ## Version 0.7.0 - December 2, 2026
 

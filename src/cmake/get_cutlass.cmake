@@ -4,7 +4,6 @@
 CPMAddPackage(
     NAME cutlass
     GITHUB_REPOSITORY NVIDIA/cutlass
-    PATCH_COMMAND git apply --ignore-space-change --ignore-whitespace ${CMAKE_CURRENT_SOURCE_DIR}/../env/cutlass.patch || exit 0
     GIT_TAG v4.2.1
     DOWNLOAD_ONLY YES
 )
