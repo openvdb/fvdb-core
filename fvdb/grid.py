@@ -794,6 +794,29 @@ class Grid:
 
         return functional.pruned_grid_single(self, mask)
 
+    def connected_components(self, mask: torch.Tensor | None = None) -> tuple[torch.Tensor, int]:
+        """Label the 6-connected components of this grid's voxels, or of the voxels ``mask`` selects.
+
+        Two voxels are in the same component if and only if a path of selected voxels joins them,
+        each step between face neighbours. Labels are dense ids in ``[0, count)``, numbered in the
+        order of each component's first voxel (the one with the lowest index).
+
+        Args:
+            mask (torch.Tensor | None): Optional boolean mask of shape ``(num_voxels,)``. ``None``
+                (default) selects every voxel.
+
+        Returns:
+            labels (torch.Tensor): Per-voxel ``int64`` labels of shape ``(num_voxels,)``, ``-1`` for
+                every voxel ``mask`` leaves out.
+            count (int): The number of components.
+
+        .. seealso:: :meth:`GridBatch.connected_components`,
+            :func:`fvdb.functional.connected_components_batch`
+        """
+        from . import functional
+
+        return functional.connected_components_single(self, mask)
+
     def clipped_grid(
         self,
         ijk_min: NumericMaxRank1,

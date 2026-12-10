@@ -249,6 +249,100 @@ def pruned_grid_single(
     return _wrap_single_grid(_fvdb_cpp.prune_grid(grid.data, JaggedTensor(mask)._impl))
 
 
+def _components_mask(
+    grid_data: _fvdb_cpp.GridBatchData, mask, num_voxels: int, device: torch.device, accept_jagged: bool
+):
+    """The bound op's mask argument: ``None``, a JaggedTensor's impl (only if ``accept_jagged``), or
+    a tensor's.
+
+    A tensor mask must be on the grid's device and have at least one dimension (``ValueError``
+    otherwise). One with one entry per voxel shares the grid's offsets, so the op's per-grid split
+    check needs no device work; any other is wrapped as a one-list JaggedTensor, so that the op
+    reports the mismatch (a ``ValueError``)."""
+    if mask is None:
+        return None
+    if accept_jagged and isinstance(mask, JaggedTensor):
+        return mask._impl
+    if isinstance(mask, torch.Tensor):
+        if mask.device != device:
+            raise ValueError(f"mask is on {mask.device}, but the grid is on {device}")
+        if mask.dim() == 0:
+            raise ValueError("mask must have one entry per voxel, got a 0-dim tensor")
+        if mask.shape[0] == num_voxels:
+            return grid_data.jagged_like(mask)
+        return JaggedTensor(mask)._impl
+    allowed = "a JaggedTensor, a torch.Tensor or None" if accept_jagged else "a torch.Tensor or None"
+    raise TypeError(f"mask must be {allowed}, got {type(mask).__name__}")
+
+
+def connected_components_batch(
+    grid: GridBatch,
+    mask: JaggedTensor | torch.Tensor | None = None,
+) -> tuple[JaggedTensor, torch.Tensor]:
+    """Label the connected components of each grid's voxels, or of the voxels ``mask`` selects.
+
+    Two voxels are in the same component if and only if a path of selected voxels joins them, each
+    step between face neighbours (6-connectivity). Each grid is labeled on its own: its labels are
+    dense ids in ``[0, counts[b])``, numbered in the order of each component's first voxel (the one
+    with the lowest index).
+
+    Example: count the regions of a signed field that are outside (``field >= 0``)::
+
+        labels, counts = fvdb.functional.connected_components_batch(grid, field.jdata >= 0)
+
+    Args:
+        grid (GridBatch): The grid batch whose voxels are labeled.
+        mask (JaggedTensor | torch.Tensor | None): Optional boolean mask with one entry per voxel, split between
+            grids as ``grid`` is (for example built with :meth:`~fvdb.GridBatch.jagged_like`).
+            ``None`` (default) selects every voxel. A ``torch.Tensor`` of shape ``(total_voxels,)``
+            is also accepted.
+
+    Returns:
+        labels (JaggedTensor): Per-voxel ``int64`` labels of shape ``(total_voxels,)``, with the
+            batch's offsets: each selected voxel's component id within its grid, and ``-1`` for
+            every voxel ``mask`` leaves out.
+        counts (torch.Tensor): ``int64`` tensor of shape ``(grid_count,)`` on the CPU holding each
+            grid's number of components.
+
+    Note:
+        On CUDA this runs NanoVDB's ``ConnectedComponents`` once per grid, and each run waits on
+        the device. A mask costs a :func:`pruned_grid_batch` of the selected voxels first. Not
+        differentiable.
+
+    .. seealso:: :func:`connected_components_single`, :func:`pruned_grid_batch`
+    """
+    mask_impl = _components_mask(grid.data, mask, grid.total_voxels, grid.device, accept_jagged=True)
+    labels, counts = _fvdb_cpp.connected_components(grid.data, mask_impl)
+    return JaggedTensor(impl=labels), counts
+
+
+def connected_components_single(
+    grid: Grid,
+    mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Label the connected components of a single grid's voxels, or of the voxels ``mask`` selects.
+
+    Two voxels are in the same component if and only if a path of selected voxels joins them, each
+    step between face neighbours (6-connectivity). Labels are dense ids in ``[0, count)``, numbered
+    in the order of each component's first voxel (the one with the lowest index).
+
+    Args:
+        grid (Grid): The grid whose voxels are labeled.
+        mask (torch.Tensor | None): Optional boolean mask of shape ``(num_voxels,)``. ``None``
+            (default) selects every voxel.
+
+    Returns:
+        labels (torch.Tensor): Per-voxel ``int64`` labels of shape ``(num_voxels,)``: each selected
+            voxel's component id, and ``-1`` for every voxel ``mask`` leaves out.
+        count (int): The number of components.
+
+    .. seealso:: :func:`connected_components_batch`
+    """
+    mask_impl = _components_mask(grid.data, mask, grid.num_voxels, grid.device, accept_jagged=False)
+    labels, counts = _fvdb_cpp.connected_components(grid.data, mask_impl)
+    return JaggedTensor(impl=labels).jdata, int(counts[0])
+
+
 def _normalize_clip_bounds(
     grid_data: _fvdb_cpp.GridBatchData,
     ijk_min: NumericMaxRank2,

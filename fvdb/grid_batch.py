@@ -1324,6 +1324,34 @@ class GridBatch:
 
         return functional.pruned_grid_batch(self, mask)
 
+    def connected_components(
+        self, mask: JaggedTensor | torch.Tensor | None = None
+    ) -> tuple[JaggedTensor, torch.Tensor]:
+        """Label the 6-connected components of each grid's voxels, or of the voxels ``mask`` selects.
+
+        Two voxels are in the same component if and only if a path of selected voxels joins them,
+        each step between face neighbours. Each grid is labeled on its own: its labels are dense ids
+        in ``[0, counts[b])``, numbered in the order of each component's first voxel (the one with
+        the lowest index).
+
+        Args:
+            mask (JaggedTensor | torch.Tensor | None): Optional boolean mask with one entry per voxel,
+                as a JaggedTensor split like this batch or a tensor of shape ``(total_voxels,)``.
+                ``None`` (default) selects every voxel.
+
+        Returns:
+            labels (JaggedTensor): Per-voxel ``int64`` labels with the batch's offsets, ``-1`` for
+                every voxel ``mask`` leaves out.
+            counts (torch.Tensor): ``int64`` CPU tensor of shape ``(grid_count,)``, each grid's
+                number of components.
+
+        .. seealso:: :meth:`Grid.connected_components`,
+            :func:`fvdb.functional.connected_components_batch`
+        """
+        from . import functional
+
+        return functional.connected_components_batch(self, mask)
+
     def origin_at(self, bi: int) -> torch.Tensor:
         """Get the world-space origin of a specific grid in this grid batch.
 
