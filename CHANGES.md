@@ -6,7 +6,7 @@ fVDB Version History
 - **`connected_components`** `Grid.connected_components(mask=None)` and `GridBatch.connected_components(mask=None)`
   (and `fvdb.functional.connected_components_batch` / `_single`) label the 6-connected components of a grid's voxels,
   or of the voxels a mask selects, returning per-voxel labels (`-1` outside the mask) and each grid's component count.
-  CUDA grids use NanoVDB's `ConnectedComponents` (openvdb #2261).
+  CUDA grids use NanoVDB's `ConnectedComponents` (openvdb #2261). Voxel coordinates must be at most `2**31 - 9`.
 - **PyTorch 2.15** fVDB is built, tested and published with PyTorch 2.15, CUDA 13.2/13.4 and Python 3.11-3.15.
   The conda development and test environments use CUDA 13.4, one of the two CUDA builds conda-forge publishes
   PyTorch 2.15 for.

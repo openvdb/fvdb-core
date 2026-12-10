@@ -284,7 +284,8 @@ def connected_components_batch(
     Two voxels are in the same component if and only if a path of selected voxels joins them, each
     step between face neighbours (6-connectivity). Each grid is labeled on its own: its labels are
     dense ids in ``[0, counts[b])``, numbered in the order of each component's first voxel (the one
-    with the lowest index).
+    with the lowest index). Voxel coordinates ``x``, ``y`` and ``z``
+    must be at most ``2**31 - 9``, or ``ValueError`` is raised.
 
     Example: count the regions of a signed field that are outside (``field >= 0``)::
 
@@ -324,7 +325,8 @@ def connected_components_single(
 
     Two voxels are in the same component if and only if a path of selected voxels joins them, each
     step between face neighbours (6-connectivity). Labels are dense ids in ``[0, count)``, numbered
-    in the order of each component's first voxel (the one with the lowest index).
+    in the order of each component's first voxel (the one with the lowest index). Voxel coordinates
+    ``x``, ``y`` and ``z`` must be at most ``2**31 - 9``, or ``ValueError`` is raised.
 
     Args:
         grid (Grid): The grid whose voxels are labeled.

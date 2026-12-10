@@ -799,7 +799,8 @@ class Grid:
 
         Two voxels are in the same component if and only if a path of selected voxels joins them,
         each step between face neighbours. Labels are dense ids in ``[0, count)``, numbered in the
-        order of each component's first voxel (the one with the lowest index).
+        order of each component's first voxel (the one with the lowest index). Voxel coordinates
+        ``x``, ``y`` and ``z`` must be at most ``2**31 - 9``, or ``ValueError`` is raised.
 
         Args:
             mask (torch.Tensor | None): Optional boolean mask of shape ``(num_voxels,)``. ``None``

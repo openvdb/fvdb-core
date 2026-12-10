@@ -25,7 +25,11 @@ namespace ops {
 ///
 /// On CUDA this runs NanoVDB's ConnectedComponents (nanovdb/tools/cuda/ConnectedComponents.cuh)
 /// once per grid, each run ending in a stream synchronization. On the CPU it is a union-find.
-/// A mask first prunes the batch to the selected voxels, then labels the pruned batch.
+/// A mask first prunes the batch to the selected voxels, then labels the pruned batch and
+/// renumbers its labels in the source batch's voxel order.
+///
+/// Raises ValueError (via TORCH_CHECK_VALUE) if a grid has a voxel coordinate within one leaf
+/// (8 voxels) of INT32_MAX, where a +1 neighbour step would wrap around index space.
 ///
 /// @param batchHdl Grid batch whose voxels are labeled.
 /// @param mask     Optional boolean JaggedTensor, one entry per voxel, split between grids exactly

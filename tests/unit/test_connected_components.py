@@ -1,13 +1,14 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
 #
+import struct
 import unittest
 
 import torch
 from parameterized import parameterized
 
 import fvdb
-from fvdb import GridBatch, JaggedTensor
+from fvdb import GridBatch, JaggedTensor, _fvdb_cpp
 
 _FACE_OFFSETS = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
 
@@ -48,6 +49,53 @@ def random_grid(device, seed: int, size: int = 24, density: float = 0.35, offset
     occ = torch.rand((size, size, size), generator=g) < density
     ijk = (torch.nonzero(occ).int() + torch.tensor(offset, dtype=torch.int32)).contiguous()
     return fvdb.Grid.from_ijk(ijk.to(device), voxel_size=0.1, origin=0.0)
+
+
+_LEAF_BYTES = 96  # sizeof(nanovdb::LeafNode<ValueOnIndex>)
+_LEAF_OFFSET_FIELD = 80  # byte offset of a leaf's first value index (LeafData::mOffset)
+_LOWER_TABLE = 1088  # byte offset of a lower internal node's child table (InternalData::mTable)
+
+
+def grid_with_reversed_leaves(a: tuple[int, int, int], b: tuple[int, int, int]) -> fvdb.Grid:
+    """A valid grid of voxels ``a`` and ``b`` (separate leaves of one lower node, ``a`` < ``b``)
+    whose leaves are stored in reverse order, so ``b`` has voxel index 0. fVDB's builders always
+    store leaves in coordinate order; a NanoVDB grid loaded from elsewhere need not."""
+    grid = fvdb.Grid.from_ijk(torch.tensor([a, b], dtype=torch.int32), voxel_size=1.0)
+    raw = bytearray(_fvdb_cpp.serialize_grid(grid.data).numpy().tobytes())
+    i64 = lambda pos: struct.unpack_from("<q", raw, pos)[0]
+
+    def leaf_at(c):
+        key = struct.pack("<3i", *c)
+        hits = [
+            i
+            for i in range(0, len(raw) - _LEAF_BYTES + 1, 8)
+            if raw[i : i + 12] == key and i64(i + _LEAF_OFFSET_FIELD) in (1, 2)
+        ]
+        assert len(hits) == 1, hits
+        return hits[0]
+
+    leaf_a, leaf_b = leaf_at(a), leaf_at(b)
+    assert leaf_b == leaf_a + _LEAF_BYTES
+    # The lower node's child slots hold each leaf's byte offset from the node.
+    slot = lambda c: (((c[0] >> 3) & 15) << 8) | (((c[1] >> 3) & 15) << 4) | ((c[2] >> 3) & 15)
+    gap = 8 * (slot(b) - slot(a))
+    slots = [
+        i
+        for i in range(0, len(raw) - gap - 7, 8)
+        if 0 < i64(i) <= leaf_a
+        and i64(i + gap) - i64(i) == _LEAF_BYTES
+        and i - (leaf_a - i64(i)) == _LOWER_TABLE + 8 * slot(a)
+    ]
+    assert len(slots) == 1, slots
+    slot_a = slots[0]
+    child_a = i64(slot_a)
+    struct.pack_into("<q", raw, slot_a, child_a + _LEAF_BYTES)
+    struct.pack_into("<q", raw, slot_a + gap, child_a)
+    raw[leaf_a:leaf_b], raw[leaf_b : leaf_b + _LEAF_BYTES] = raw[leaf_b : leaf_b + _LEAF_BYTES], raw[leaf_a:leaf_b]
+    struct.pack_into("<Q", raw, leaf_a + _LEAF_OFFSET_FIELD, 1)
+    struct.pack_into("<Q", raw, leaf_b + _LEAF_OFFSET_FIELD, 2)
+    serialized = torch.frombuffer(raw, dtype=torch.int8).clone()
+    return fvdb.Grid(data=_fvdb_cpp.deserialize_grid(serialized))
 
 
 class ConnectedComponentsTests(unittest.TestCase):
@@ -217,6 +265,46 @@ class ConnectedComponentsTests(unittest.TestCase):
         jagged, jagged_counts = batch.connected_components(batch.jagged_like(mask))
         self.assertTrue(torch.equal(plain.jdata, jagged.jdata))
         self.assertTrue(torch.equal(plain_counts, jagged_counts))
+
+    @parameterized.expand(_DEVICES)
+    def test_numbering_follows_source_voxel_order(self, device):
+        # Pruning rebuilds the grid in coordinate order, which differs from this grid's.
+        grid = grid_with_reversed_leaves((3, 5, 7), (19, 5, 7)).to(self._device(device))
+        self.assertEqual(grid.ijk.tolist(), [[19, 5, 7], [3, 5, 7]])
+        everything = torch.ones(2, dtype=torch.bool, device=grid.device)
+        for mask in (None, everything):
+            labels, count = grid.connected_components(mask)
+            self.assertEqual(labels.tolist(), [0, 1])
+            self.assertEqual(count, 2)
+        # In a batch, with a middle grid that has no selected voxels and so no components.
+        middle = random_grid(grid.device, seed=3, size=6)
+        batch = GridBatch.from_cat([grid, middle, grid])
+        self.assertEqual(batch.ijk.jdata[[0, 1, -2, -1], 0].tolist(), [19, 3, 19, 3])
+        mask = torch.ones(batch.total_voxels, dtype=torch.bool, device=grid.device)
+        mask[2:-2] = False
+        batch_labels, counts = batch.connected_components(mask)
+        self.assertEqual(batch_labels.jdata.tolist(), [0, 1] + [-1] * middle.num_voxels + [0, 1])
+        self.assertEqual(counts.tolist(), [2, 0, 2])
+
+    @parameterized.expand(_DEVICES)
+    def test_coordinate_limits(self, device):
+        dev = self._device(device)
+        hi, lo = 2**31 - 1, -(2**31)
+        make = lambda xs: fvdb.Grid.from_ijk(
+            torch.tensor([[x, 0, 0] for x in xs], dtype=torch.int32, device=dev), voxel_size=1.0
+        )
+        # A +1 step past the top of index space wraps to the bottom and would join these voxels.
+        for xs in ([hi, lo], [hi - 7, lo]):
+            grid = make(xs)
+            with self.assertRaises(ValueError):
+                grid.connected_components()
+            with self.assertRaises(ValueError):
+                grid.connected_components(torch.ones(2, dtype=torch.bool, device=dev))
+        # The bottom of index space is only reached by such a wrap, so it is allowed.
+        for mask in (None, torch.ones(2, dtype=torch.bool, device=dev)):
+            labels, count = make([hi - 8, lo]).connected_components(mask)
+            self.assertEqual(count, 2)
+            self.assertEqual(sorted(labels.tolist()), [0, 1])
 
 
 if __name__ == "__main__":

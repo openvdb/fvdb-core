@@ -65,6 +65,10 @@ labelAllVoxels<torch::kCUDA>(const GridBatchData &batchHdl) {
         op.setVerbose(0);
         // Synchronizes the stream before returning. The label buffer is indexed by value index,
         // whose slot 0 is the background, so voxel v of the grid (0-based) is slot v + 1.
+        // NanoVDB documents only dense ids, but ranks components by their lowest slot (leaf order,
+        // then lowest voxel within the leaf), which for the grids fVDB accepts, whose value indices
+        // ascend with leaf order (isVoxelBlockManagerCompatible), is their lowest voxel index.
+        // test_matches_reference checks this numbering.
         auto result       = op.getVoxelLabelsAndCount();
         auto &voxelLabels = result.first;
         // One slot per value index: exactly the active voxels plus the background slot. NanoVDB
@@ -143,6 +147,48 @@ labelAllVoxels<torch::kCPU>(const GridBatchData &batchHdl) {
     return {labels, counts};
 }
 
+/// Returns @p labels, as labelAllVoxels returns them for @p batchHdl, renumbered so that each
+/// grid's components follow the order of their lowest @p sourceIndex: the int64 index of each
+/// voxel in a source batch whose grids' indices ascend from one grid to the next. Used for a
+/// pruned batch, whose voxel order can differ from the source grid's leaf order.
+torch::Tensor
+renumberBySourceIndex(const GridBatchData &batchHdl,
+                      const torch::Tensor &labels,
+                      const torch::Tensor &counts,
+                      const torch::Tensor &sourceIndex) {
+    const int64_t total = counts.sum().item<int64_t>();
+    if (total == 0) {
+        return labels;
+    }
+    // If the voxels keep their source order (always so for grids fVDB builds), the labels already
+    // follow it. Checking this skips a scatter whose updates mostly land on one entry when a
+    // single component holds most voxels.
+    const int64_t n = sourceIndex.size(0);
+    if (n < 2 || sourceIndex.slice(0, 1).gt(sourceIndex.slice(0, 0, n - 1)).all().item<bool>()) {
+        return labels;
+    }
+    const auto i64            = torch::dtype(torch::kInt64).device(labels.device());
+    const int64_t batchSize   = batchHdl.batchSize();
+    torch::Tensor voxelCounts = torch::empty({batchSize}, torch::dtype(torch::kInt64));
+    auto voxelCountsAcc       = voxelCounts.accessor<int64_t, 1>();
+    for (int64_t bi = 0; bi < batchSize; ++bi) {
+        voxelCountsAcc[bi] = batchHdl.numVoxelsAt(bi);
+    }
+    // Offsets that make each grid's labels unique across the batch, spread over its voxels.
+    const torch::Tensor labelOffsets = (torch::cumsum(counts, 0) - counts).to(labels.device());
+    const torch::Tensor offsets =
+        torch::repeat_interleave(labelOffsets, voxelCounts.to(labels.device()), 0, labels.size(0));
+    const torch::Tensor ids   = labels + offsets;
+    const torch::Tensor first = torch::full({total}, std::numeric_limits<int64_t>::max(), i64)
+                                    .scatter_reduce_(0, ids, sourceIndex, "amin");
+    // Each grid's source indices follow the previous grid's, so sorting the whole batch's
+    // components by first voxel keeps every grid's components within its own label range.
+    const torch::Tensor order = torch::argsort(first);
+    torch::Tensor rank        = torch::empty_like(order);
+    rank.index_put_({order}, torch::arange(total, i64));
+    return rank.index({ids}) - offsets;
+}
+
 } // namespace
 
 std::tuple<JaggedTensor, torch::Tensor>
@@ -152,14 +198,39 @@ connectedComponents(const GridBatchData &batchHdl, const std::optional<JaggedTen
     TORCH_CHECK_VALUE(batchHdl.device().is_cpu() || batchHdl.device().is_cuda(),
                       "connected_components supports CPU and CUDA grids, got ",
                       batchHdl.device());
+    // Neighbour lookups step +1 voxel along each axis on the CPU and +1 leaf origin in NanoVDB's
+    // CUDA kernel, and neither steps in the -axis direction. A step past INT32_MAX wraps to
+    // INT32_MIN and would join voxels on opposite sides of index space, so grids reaching within a
+    // leaf of the top of index space are rejected; the bottom is only ever reached by such a wrap.
+    constexpr int32_t kLeafDim  = int32_t(nanovdb::NanoLeaf<nanovdb::ValueOnIndex>::DIM);
+    constexpr int32_t kMaxCoord = std::numeric_limits<int32_t>::max() - kLeafDim;
+    for (int64_t bi = 0; bi < batchHdl.batchSize(); ++bi) {
+        if (batchHdl.numVoxelsAt(bi) == 0) {
+            continue;
+        }
+        const nanovdb::CoordBBox &bbox = batchHdl.bboxAt(bi);
+        for (int axis = 0; axis < 3; ++axis) {
+            TORCH_CHECK_VALUE(bbox.max()[axis] <= kMaxCoord,
+                              "connected_components supports voxel coordinates up to ",
+                              kMaxCoord,
+                              ", but grid ",
+                              bi,
+                              " reaches ",
+                              bbox.max()[axis],
+                              " along axis ",
+                              axis);
+        }
+    }
+
     if (!mask.has_value()) {
         auto [labels, counts] = FVDB_DISPATCH_KERNEL_DEVICE(
             batchHdl.device(), [&]() { return labelAllVoxels<DeviceTag>(batchHdl); });
         return {batchHdl.jaggedTensor(labels), counts};
     }
 
-    // Label the pruned batch, then scatter its labels back to the voxels they came from; every
-    // other voxel gets -1. pruneGrid validates the mask (shape, dtype, device and per-grid split).
+    // Label the pruned batch, renumber its labels in the source grid's voxel order, and scatter
+    // them back to the voxels they came from; every other voxel gets -1. pruneGrid validates the
+    // mask (shape, dtype, device and per-grid split).
     const c10::intrusive_ptr<GridBatchData> pruned = pruneGrid(batchHdl, mask.value());
     auto [prunedLabels, counts]                    = FVDB_DISPATCH_KERNEL_DEVICE(
         pruned->device(), [&]() { return labelAllVoxels<DeviceTag>(*pruned); });
@@ -168,9 +239,10 @@ connectedComponents(const GridBatchData &batchHdl, const std::optional<JaggedTen
                                        int64_t(-1),
                                        torch::dtype(torch::kInt64).device(batchHdl.device()));
     if (prunedLabels.numel() > 0) {
-        const JaggedTensor ijk    = activeGridCoords(*pruned);
-        const torch::Tensor index = ijkToIndex(batchHdl, ijk, /*cumulative=*/true).jdata();
-        labels.index_copy_(0, index.to(torch::kInt64), prunedLabels);
+        const JaggedTensor ijk = activeGridCoords(*pruned);
+        const torch::Tensor index =
+            ijkToIndex(batchHdl, ijk, /*cumulative=*/true).jdata().to(torch::kInt64);
+        labels.index_copy_(0, index, renumberBySourceIndex(*pruned, prunedLabels, counts, index));
     }
     return {batchHdl.jaggedTensor(labels), counts};
 }

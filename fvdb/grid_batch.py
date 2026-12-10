@@ -1332,7 +1332,8 @@ class GridBatch:
         Two voxels are in the same component if and only if a path of selected voxels joins them,
         each step between face neighbours. Each grid is labeled on its own: its labels are dense ids
         in ``[0, counts[b])``, numbered in the order of each component's first voxel (the one with
-        the lowest index).
+        the lowest index). Voxel coordinates ``x``, ``y`` and ``z``
+        must be at most ``2**31 - 9``, or ``ValueError`` is raised.
 
         Args:
             mask (JaggedTensor | torch.Tensor | None): Optional boolean mask with one entry per voxel,
