@@ -11,7 +11,11 @@
 
 #include <c10/cuda/CUDAGuard.h>
 
-#include <cub/cub.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_scan.cuh>
+#include <cub/util_type.cuh>
 #include <cuda/cmath>
 #include <cuda/std/utility>
 #include <thrust/binary_search.h>

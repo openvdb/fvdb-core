@@ -15,6 +15,8 @@ fVDB Version History
   wheels; nightly wheels keep `12.0+PTX`, as PyTorch's nightlies do.
 - **CUTLASS** is now used unmodified. The `env/cutlass.patch` workaround for `cutlass/half.h` is removed, as the
   CUDA 12.6 through 13.4 headers compile the unpatched code.
+- **CCCL 3.6** CUDA sources include the specific CUB headers they use instead of `<cub/cub.cuh>`, which CCCL 3.6
+  warns about and fVDB's `-Werror` turns into a build error.
 
 ## Version 0.7.0 - December 2, 2026
 
