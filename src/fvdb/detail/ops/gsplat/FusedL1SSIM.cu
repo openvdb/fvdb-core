@@ -35,7 +35,8 @@
 #include <torch/csrc/cuda/nccl.h>
 #include <torch/types.h>
 
-#include <cub/cub.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <cub/device/device_reduce.cuh>
 
 #include <cooperative_groups.h>
 

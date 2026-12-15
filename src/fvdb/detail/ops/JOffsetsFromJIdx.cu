@@ -8,8 +8,6 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAGuard.h>
 
-#include <cub/cub.cuh>
-
 namespace fvdb {
 namespace detail {
 namespace ops {

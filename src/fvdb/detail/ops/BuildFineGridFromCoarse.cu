@@ -28,7 +28,7 @@
 #include <c10/cuda/CUDAMathCompat.h>
 #include <torch/types.h>
 
-#include <cub/cub.cuh>
+#include <cub/device/device_segmented_reduce.cuh>
 
 namespace fvdb::detail::ops {
 
