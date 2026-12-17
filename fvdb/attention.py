@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 from typing import cast
 
@@ -87,21 +88,23 @@ def _make_nested_tensor(jt: JaggedTensor) -> torch.Tensor:
 
 _HALF_DTYPES = (torch.float16, torch.bfloat16)
 _INT32_MAX = 2**31 - 1
+# Head dimensions the flash kernel behind varlen_attn accepts. It does not pad, unlike SDPA.
+_FLASH_MAX_HEAD_DIM = 256
+_FLASH_HEAD_DIM_MULTIPLE = 8
 
 
+@functools.cache
 def _varlen_attn_has_scale() -> bool:
     """True when torch provides ``varlen_attn`` with a ``scale`` argument (PyTorch 2.11+).
 
-    PyTorch 2.10 already has ``varlen_attn``, but without ``scale``.
+    PyTorch 2.10 already has ``varlen_attn``, but without ``scale``. Checked on first use,
+    because importing ``torch.nn.attention.varlen`` loads ``torch._dynamo`` (about a second).
     """
     try:
         from torch.nn.attention.varlen import varlen_attn
     except ImportError:
         return False
     return "scale" in inspect.signature(varlen_attn).parameters
-
-
-_VARLEN_ATTN_HAS_SCALE = _varlen_attn_has_scale()
 
 
 def _same_offsets(a: JaggedTensor, b: JaggedTensor) -> bool:
@@ -120,15 +123,23 @@ def _shares_offsets(a: JaggedTensor, b: JaggedTensor) -> bool:
 
 
 def _global_varlen_available(query: JaggedTensor, key: JaggedTensor, value: JaggedTensor) -> bool:
-    """True when global attention can run on ``varlen_attn`` with the input dtype."""
+    """True when global attention can run on ``varlen_attn``.
+
+    That needs CUDA half-precision inputs on SM80+, one head dimension for query, key and
+    value that the flash kernel accepts, ``varlen_attn`` with a ``scale`` argument, and a :func:`torch.nn.attention.sdpa_kernel` context that allows flash. Other
+    inputs run on the nested-tensor path, which SDPA pads and validates itself.
+    """
     q = query.jdata
     if q.device.type != "cuda" or q.dtype not in _HALF_DTYPES:
         return False
     if key.jdata.dtype != q.dtype or value.jdata.dtype != q.dtype:
         return False
-    if value.jdata.size(-1) != q.size(-1) or key.jdata.size(1) != q.size(1):
+    head_dim = q.size(-1)
+    if key.jdata.size(-1) != head_dim or value.jdata.size(-1) != head_dim or key.jdata.size(1) != q.size(1):
         return False
-    if not _VARLEN_ATTN_HAS_SCALE:
+    if head_dim > _FLASH_MAX_HEAD_DIM or head_dim % _FLASH_HEAD_DIM_MULTIPLE != 0:
+        return False
+    if not _varlen_attn_has_scale():
         return False
     # varlen_attn may run flash whatever the sdpa_kernel context (PyTorch 2.11-2.14), or raise
     # when neither flash nor cuDNN is enabled (2.15+). A context without flash therefore keeps
@@ -183,8 +194,9 @@ def scaled_dot_product_attention(
     back to a :class:`JaggedTensor`.
 
     Float16 and bfloat16 inputs on SM80+ GPUs run ``torch.nn.attention.varlen.varlen_attn``
-    (PyTorch 2.11+) directly on the flat ``jdata`` buffers, when the value dimension equals
-    the query's and the :func:`torch.nn.attention.sdpa_kernel` context allows flash attention.
+    (PyTorch 2.11+) directly on the flat ``jdata`` buffers, when query, key and value share one
+    head dimension that is a multiple of 8 and at most 256, and the
+    :func:`torch.nn.attention.sdpa_kernel` context allows flash attention.
     This path makes no nested tensors. It waits for the device only to read sequence lengths
     that have not been read yet: once ``lshape`` has been read on the inputs, or on the tensor
     they were made from with :meth:`JaggedTensor.jagged_like`, the host keeps queuing work.
@@ -212,10 +224,15 @@ def scaled_dot_product_attention(
             value dimension.  Key and value must share the same sequence
             lengths.
         scale: Scaling factor applied to the dot products before softmax.
+            Must be greater than 0.
 
     Returns:
         A JaggedTensor of shape ``[B, -1, H, V]`` containing the attention
         output, with the same jagged structure as the query.
+
+    Raises:
+        ValueError: If ``scale`` is not greater than 0, or the inputs do not
+            have matching batch sizes, sequence lengths, or shapes.
     """
 
     for name, jt in [("query", query), ("key", key), ("value", value)]:
@@ -232,6 +249,10 @@ def scaled_dot_product_attention(
             f"query, key, and value must have the same batch size (num_tensors), "
             f"got {query.num_tensors}, {key.num_tensors}, {value.num_tensors}"
         )
+    # The flash kernel returns NaN for a scale that is not positive, on nested tensors and in
+    # varlen_attn alike, and PyTorch 2.15's varlen_attn rejects it; reject it on every path.
+    if not scale > 0:
+        raise ValueError(f"scale must be greater than 0, got {scale}")
     if not _same_offsets(key, value):
         raise ValueError("key and value must have matching sequence lengths (joffsets differ)")
 

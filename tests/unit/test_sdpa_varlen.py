@@ -12,6 +12,8 @@ queues its work without a device sync, and that a sdpa_kernel context without fl
 keeps the nested-tensor path.
 """
 
+import subprocess
+import sys
 import unittest
 
 import torch
@@ -25,7 +27,7 @@ from fvdb import attention as fvdb_attention
 def _varlen_runs() -> bool:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
         return False
-    return fvdb_attention._VARLEN_ATTN_HAS_SCALE
+    return fvdb_attention._varlen_attn_has_scale()
 
 
 def _reference(q_list, k_list, v_list, scale):
@@ -146,7 +148,7 @@ class TestSDPAVarlen(unittest.TestCase):
             torch.cuda.set_sync_debug_mode("default")
 
     def test_sdpa_kernel_without_flash_keeps_nested_path(self):
-        """A MATH- or EFFICIENT-only context runs that backend instead of varlen_attn."""
+        """A MATH- or EFFICIENT-only context keeps the nested-tensor path and matches dense attention."""
         scale = self.D**-0.5
         lens = [37, 128, 5]
         q_list, k_list, v_list = (self._lists(lens, torch.float16) for _ in range(3))
@@ -163,6 +165,40 @@ class TestSDPAVarlen(unittest.TestCase):
         """Float32 inputs stay on the nested-tensor path."""
         jq = fvdb.JaggedTensor(self._lists([10, 20], torch.float32))
         self.assertFalse(fvdb_attention._global_varlen_available(jq, jq, jq))
+
+    def _check_nested_fallback(self, head_dim, scale, tol):
+        lens = [37, 128, 5]
+        q_list, k_list, v_list = (
+            [torch.randn(n, self.H, head_dim, device="cuda", dtype=torch.float16) for n in lens] for _ in range(3)
+        )
+        jq = fvdb.JaggedTensor(q_list)
+        jk, jv = jq.jagged_like(torch.cat(k_list, 0)), jq.jagged_like(torch.cat(v_list, 0))
+        self.assertFalse(fvdb_attention._global_varlen_available(jq, jk, jv))
+        out = fvdb.scaled_dot_product_attention(jq, jk, jv, scale=scale)
+        torch.testing.assert_close(out.jdata.float(), _reference(q_list, k_list, v_list, scale), atol=tol, rtol=tol)
+
+    def test_head_dim_flash_rejects_keeps_nested_path(self):
+        """Head dimensions flash cannot run (over 256, or not a multiple of 8) use SDPA, which pads."""
+        for head_dim in (288, 60, 4):
+            with self.subTest(head_dim=head_dim):
+                self._check_nested_fallback(head_dim, head_dim**-0.5, 3e-3)
+
+    def test_non_positive_scale_raises(self):
+        """Flash returns NaN for a scale that is not positive, so every path rejects it."""
+        for dtype in (torch.float16, torch.float32):
+            jq = fvdb.JaggedTensor(self._lists([10, 20], dtype))
+            for scale in (0.0, -0.125, float("nan")):
+                with self.subTest(dtype=dtype, scale=scale), self.assertRaisesRegex(ValueError, "scale"):
+                    fvdb.scaled_dot_product_attention(jq, jq, jq, scale=scale)
+
+
+class TestSDPAImport(unittest.TestCase):
+    """Importing fvdb stays cheap."""
+
+    def test_import_does_not_load_varlen(self):
+        """torch.nn.attention.varlen loads torch._dynamo (about a second), so fvdb imports it on first use."""
+        code = "import sys, fvdb; sys.exit('torch.nn.attention.varlen' in sys.modules)"
+        self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
 
 
 if __name__ == "__main__":
