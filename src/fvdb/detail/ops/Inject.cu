@@ -11,10 +11,6 @@
 #include <fvdb/detail/utils/nanovdb/ActiveVoxelIterator.h>
 
 #include <nanovdb/NanoVDB.h>
-#include <nanovdb/tools/CreateNanoGrid.h>
-#include <nanovdb/tools/GridBuilder.h>
-#include <nanovdb/tools/cuda/PruneGrid.cuh>
-#include <nanovdb/util/MorphologyHelpers.h>
 #include <nanovdb/util/cuda/Injection.cuh>
 #include <nanovdb/util/cuda/Util.h>
 
@@ -83,7 +79,7 @@ stridesAndContiguousStrides(const torch::Tensor &tensor) {
     return {retContigStrides.to(tensor.device()), retStrides.to(tensor.device())};
 }
 
-/// @brief Fucntor to perform injection over an N-dimensional sidecar of a grid.
+/// @brief Functor to perform injection over an N-dimensional sidecar of a grid.
 /// @tparam ValueType The type of the values in the sidecar.
 /// @tparam Offset An offseet to apply to all indices in the index grid (default is -1 to ignore the
 /// background value)
