@@ -8,13 +8,15 @@ Float16 and bfloat16 inputs on SM80+ GPUs run torch's varlen_attn on the flat jd
 buffers. These tests check it against per-sequence dense attention in float32, for
 forward and backward, with query and key lengths that differ, non-contiguous inputs,
 and an empty batch element. They also check that a call on tensors sharing offsets
-queues its work without a device sync.
+queues its work without a device sync, and that a sdpa_kernel context without flash
+keeps the nested-tensor path.
 """
 
 import unittest
 
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 import fvdb
 from fvdb import attention as fvdb_attention
@@ -23,11 +25,7 @@ from fvdb import attention as fvdb_attention
 def _varlen_runs() -> bool:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
         return False
-    try:
-        from torch.nn.attention.varlen import varlen_attn  # noqa: F401
-    except ImportError:
-        return False
-    return True
+    return fvdb_attention._VARLEN_ATTN_HAS_SCALE
 
 
 def _reference(q_list, k_list, v_list, scale):
@@ -41,7 +39,7 @@ def _reference(q_list, k_list, v_list, scale):
     return torch.cat(out, 0)
 
 
-@unittest.skipUnless(_varlen_runs(), "needs CUDA SM80+ and torch.nn.attention.varlen")
+@unittest.skipUnless(_varlen_runs(), "needs CUDA SM80+ and varlen_attn with scale (PyTorch 2.11+)")
 class TestSDPAVarlen(unittest.TestCase):
     """fvdb.scaled_dot_product_attention on its varlen path, against dense attention per sequence."""
 
@@ -131,6 +129,35 @@ class TestSDPAVarlen(unittest.TestCase):
             fvdb.scaled_dot_product_attention(jq, jk, jv, scale=scale)
         finally:
             torch.cuda.set_sync_debug_mode("default")
+
+    def test_derived_from_warm_source_does_not_sync(self):
+        """Fresh q, k and v made with jagged_like from a tensor whose lshape was read do not sync."""
+        scale = self.D**-0.5
+        x = fvdb.JaggedTensor(self._lists([300, 120], torch.bfloat16))
+        _ = x.lshape  # one host copy of the offsets; tensors made from x inherit the lengths
+        fvdb.scaled_dot_product_attention(x, x, x, scale=scale)  # warm up imports and kernels
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            for _ in range(2):
+                q, k, v = (x.jagged_like(torch.randn_like(x.jdata)) for _ in range(3))
+                fvdb.scaled_dot_product_attention(q, k, v, scale=scale)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+    def test_sdpa_kernel_without_flash_keeps_nested_path(self):
+        """A MATH- or EFFICIENT-only context runs that backend instead of varlen_attn."""
+        scale = self.D**-0.5
+        lens = [37, 128, 5]
+        q_list, k_list, v_list = (self._lists(lens, torch.float16) for _ in range(3))
+        jq = fvdb.JaggedTensor(q_list)
+        jk, jv = jq.jagged_like(torch.cat(k_list, 0)), jq.jagged_like(torch.cat(v_list, 0))
+        ref = _reference(q_list, k_list, v_list, scale)
+        for backend in (SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION):
+            with self.subTest(backend=backend), sdpa_kernel([backend]):
+                self.assertFalse(fvdb_attention._global_varlen_available(jq, jk, jv))
+                out = fvdb.scaled_dot_product_attention(jq, jk, jv, scale=scale)
+                torch.testing.assert_close(out.jdata.float(), ref, atol=3e-3, rtol=3e-3)
 
     def test_float32_keeps_nested_path(self):
         """Float32 inputs stay on the nested-tensor path."""

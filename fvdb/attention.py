@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import cast
 
 import torch
@@ -88,6 +89,21 @@ _HALF_DTYPES = (torch.float16, torch.bfloat16)
 _INT32_MAX = 2**31 - 1
 
 
+def _varlen_attn_has_scale() -> bool:
+    """True when torch provides ``varlen_attn`` with a ``scale`` argument (PyTorch 2.11+).
+
+    PyTorch 2.10 already has ``varlen_attn``, but without ``scale``.
+    """
+    try:
+        from torch.nn.attention.varlen import varlen_attn
+    except ImportError:
+        return False
+    return "scale" in inspect.signature(varlen_attn).parameters
+
+
+_VARLEN_ATTN_HAS_SCALE = _varlen_attn_has_scale()
+
+
 def _same_offsets(a: JaggedTensor, b: JaggedTensor) -> bool:
     """True when two jagged tensors have the same sequence lengths.
 
@@ -112,32 +128,36 @@ def _global_varlen_available(query: JaggedTensor, key: JaggedTensor, value: Jagg
         return False
     if value.jdata.size(-1) != q.size(-1) or key.jdata.size(1) != q.size(1):
         return False
-    if torch.cuda.get_device_capability(q.device)[0] < 8:
+    if not _VARLEN_ATTN_HAS_SCALE:
         return False
-    try:
-        from torch.nn.attention.varlen import varlen_attn  # noqa: F401
-    except ImportError:
+    # varlen_attn may run flash whatever the sdpa_kernel context (PyTorch 2.11-2.14), or raise
+    # when neither flash nor cuDNN is enabled (2.15+). A context without flash therefore keeps
+    # the nested-tensor path, which honours it.
+    if not torch.backends.cuda.flash_sdp_enabled():
         return False
-    return True
+    return torch.cuda.get_device_capability(q.device)[0] >= 8
 
 
 def _global_varlen_attention(query: JaggedTensor, key: JaggedTensor, value: JaggedTensor, scale: float) -> JaggedTensor:
     """Global attention with ``varlen_attn``. Query and key may have different sequence lengths.
 
-    Sequence lengths come from the host-side ``lshape`` and the output reuses the query's
-    offsets, so the call queues its kernels without waiting for the device.
+    Sequence lengths come from ``lshape`` and the output reuses the query's offsets. Reading
+    ``lshape`` copies the offsets to the host the first time, unless the tensor was made with
+    ``jagged_like`` from one that had already read it; after that the call queues its kernels
+    without waiting for the device.
     """
     from torch.nn.attention.varlen import varlen_attn
 
+    shared = _shares_offsets(query, key)
     q_lens = cast(list[int], query.lshape)
-    k_lens = cast(list[int], key.lshape)
+    k_lens = q_lens if shared else cast(list[int], key.lshape)
     if sum(q_lens) == 0:
         return query.jagged_like(value.jdata.new_empty((0, value.jdata.size(1), value.jdata.size(2))))
     if max(sum(q_lens), sum(k_lens)) > _INT32_MAX:
         raise ValueError("Token count exceeds the int32 range of cu_seqlens")
 
     cu_q = query.joffsets.to(torch.int32)
-    cu_k = cu_q if _shares_offsets(query, key) else key.joffsets.to(torch.int32)
+    cu_k = cu_q if shared else key.joffsets.to(torch.int32)
     out = varlen_attn(
         query.jdata.contiguous(),
         key.jdata.contiguous(),
@@ -163,8 +183,11 @@ def scaled_dot_product_attention(
     back to a :class:`JaggedTensor`.
 
     Float16 and bfloat16 inputs on SM80+ GPUs run ``torch.nn.attention.varlen.varlen_attn``
-    (PyTorch 2.11+) directly on the flat ``jdata`` buffers. This path makes no nested tensors
-    and does not wait for the device, so the host can keep queuing work.
+    (PyTorch 2.11+) directly on the flat ``jdata`` buffers, when the value dimension equals
+    the query's and the :func:`torch.nn.attention.sdpa_kernel` context allows flash attention.
+    This path makes no nested tensors. It waits for the device only to read sequence lengths
+    that have not been read yet: once ``lshape`` has been read on the inputs, or on the tensor
+    they were made from with :meth:`JaggedTensor.jagged_like`, the host keeps queuing work.
 
     Otherwise, the SDP backend (flash, memory-efficient, math, or cuDNN) is chosen
     automatically based on the context set by
