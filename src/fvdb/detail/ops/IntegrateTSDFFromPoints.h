@@ -36,13 +36,16 @@ namespace ops {
 /// @param truncationMargin  World-space truncation distance.
 /// @param points  JaggedTensor [B, N_i, 3] of world-space point
 ///                positions. Each batch item may have a different
-///                `N_i`.
+///                `N_i`. Any floating-point dtype, independent of the
+///                `tsdf` dtype (e.g. fp32 points with fp16 sidecars);
+///                read in the sidecar's op-math type.
 /// @param sensorOrigins  [B, 3] per-batch sensor origin in world
 ///                       space (one origin per sweep; per-ray
-///                       origins are future work).
-/// @param tsdf  JaggedTensor [totalVoxels, 1] — TSDF values on `grid`.
-/// @param weights  JaggedTensor [totalVoxels, 1] — integration
-///                 weights on `grid`.
+///                       origins are future work). Any floating-point
+///                       dtype, as for `points`.
+/// @param tsdf  JaggedTensor [totalVoxels]: TSDF values on `grid`.
+/// @param weights  JaggedTensor [totalVoxels]: integration weights on
+///                 `grid`, same dtype as `tsdf`.
 /// @param carveFreeSpace  If true, voxels observed to be in front of
 ///                        the endpoint (outside the truncation band)
 ///                        get TSDF = +1 and weight = 1. Matches
@@ -98,8 +101,8 @@ integrateTSDFFromPointsWithFeatures(const c10::intrusive_ptr<GridBatchData> grid
 ///              previous calls.
 /// @param truncationMargin  World-space truncation distance.
 /// @param pointsPerFrame  Per-frame point clouds, `pointsPerFrame[i]`
-///                        is `[N_i, 3]` in world frame. Count
-///                        determines N.
+///                        is `[N_i, 3]` in world frame, any
+///                        floating-point dtype. Count determines N.
 /// @param sensorOrigins  `[N, 3]` per-frame sensor origin in world
 ///                       space, same as the single-frame API
 ///                       accepts a `[batchSize, 3]` tensor.

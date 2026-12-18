@@ -60,10 +60,11 @@ namespace ops {
 ///                          endpoint are "hit"). Also drives the
 ///                          shell allocator's dilation.
 /// @param points  JaggedTensor [B, N_i, 3] of world-space point
-///                positions.
+///                positions. Any floating-point dtype, independent of
+///                the `logOdds` dtype; read in its op-math type.
 /// @param sensorOrigins  [B, 3] per-batch sensor origin in world
-///                       space.
-/// @param logOdds  JaggedTensor [totalVoxels, 1] — current log-odds
+///                       space. Any floating-point dtype.
+/// @param logOdds  JaggedTensor [totalVoxels] (1-D): current log-odds
 ///                 values on `grid`.
 /// @param logOddsHit  Increment per ray endpoint observation
 ///                    (typical: +0.85).

@@ -160,8 +160,8 @@ template <typename ScalarDataType,
           typename FeatureAccumT>
 __global__ void
 rayWalkIntegrateKernel(const fvdb::BatchGridAccessor unionGridAcc,
-                       const fvdb::JaggedRAcc64<ScalarDataType, 2> pointsAcc,
-                       const fvdb::TorchRAcc64<ScalarDataType, 2> sensorOriginsAcc,
+                       const fvdb::JaggedRAcc64<AccumT, 2> pointsAcc,
+                       const fvdb::TorchRAcc64<AccumT, 2> sensorOriginsAcc,
                        const bool hasFeatures,
                        const int64_t featureDim,
                        const fvdb::JaggedRAcc64<FeatureDataType, 2> pointFeaturesAcc,
@@ -510,10 +510,18 @@ doIntegrateFromPoints(const double truncationMargin,
                     C10_CUDA_KERNEL_LAUNCH_CHECK();
                 }
 
-                // Step 2: ray-walk every point and accumulate.
-                auto pointsAcc = points.packed_accessor64<scalar_t, 2, torch::RestrictPtrTraits>();
-                auto sensorAcc =
-                    sensorOrigins.packed_accessor64<scalar_t, 2, torch::RestrictPtrTraits>();
+                // Step 2: ray-walk every point and accumulate. Points and
+                // origins are read in the op-math type, whatever dtype the
+                // caller passed: fp16 sidecars can take fp32 world
+                // coordinates, which keep LiDAR-range endpoints off fp16's
+                // coarse lattice (1.6 cm spacing at 16-32 m).
+                const auto mathDtype         = c10::CppTypeToScalarType<accum_t>::value;
+                const JaggedTensor pointsM   = points.scalar_type() == mathDtype
+                                                   ? points
+                                                   : points.jagged_like(points.jdata().to(mathDtype));
+                const torch::Tensor originsM = sensorOrigins.to(mathDtype);
+                auto pointsAcc = pointsM.packed_accessor64<accum_t, 2, torch::RestrictPtrTraits>();
+                auto sensorAcc = originsM.packed_accessor64<accum_t, 2, torch::RestrictPtrTraits>();
                 auto pointFeaturesAcc =
                     hasFeatures
                         ? pointFeatures.packed_accessor64<feature_t, 2, torch::RestrictPtrTraits>()
@@ -624,10 +632,12 @@ checkCommonInputs(const c10::intrusive_ptr<GridBatchData> &grid,
     TORCH_CHECK_TYPE(tsdf.is_floating_point(), "tsdf must be a floating-point dtype");
     TORCH_CHECK_TYPE(weights.scalar_type() == tsdf.scalar_type(),
                      "weights dtype must match tsdf dtype");
-    TORCH_CHECK_TYPE(points.scalar_type() == tsdf.scalar_type(),
-                     "points dtype must match tsdf dtype");
-    TORCH_CHECK_TYPE(sensorOrigins.scalar_type() == tsdf.scalar_type(),
-                     "sensorOrigins dtype must match tsdf dtype");
+    // Points and origins may use any floating-point dtype, independent of
+    // the sidecar dtype (e.g. fp32 coordinates with fp16 sidecars); the
+    // kernel reads them in the sidecar's op-math type.
+    TORCH_CHECK_TYPE(points.is_floating_point(), "points must be a floating-point dtype");
+    TORCH_CHECK_TYPE(sensorOrigins.is_floating_point(),
+                     "sensorOrigins must be a floating-point dtype");
     TORCH_CHECK_VALUE(tsdf.numel() == grid->totalVoxels(),
                       "tsdf size (",
                       tsdf.numel(),
@@ -793,10 +803,10 @@ integrateTSDFFromPointsFrames(const c10::intrusive_ptr<GridBatchData> grid,
                           "pointsPerFrame[",
                           i,
                           "] must be on the same device as tsdf");
-        TORCH_CHECK_TYPE(ptsTensor.scalar_type() == tsdf.scalar_type(),
+        TORCH_CHECK_TYPE(ptsTensor.is_floating_point(),
                          "pointsPerFrame[",
                          i,
-                         "] dtype must match tsdf dtype");
+                         "] must be a floating-point dtype");
 
         // Wrap the [N_i, 3] tensor as a batch-1 JaggedTensor to reuse
         // the existing buildUnionGrid + doIntegrateFromPoints helpers

@@ -2596,6 +2596,48 @@ class TestBasicOps(unittest.TestCase):
         expected = (tsdf[carved] * weights[carved] + 1) / (weights[carved] + 1)
         torch.testing.assert_close(new_tsdf[idx[carved]], expected)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for integrate_*_from_points")
+    def test_integrate_from_points_accepts_float32_points_with_float16_sidecars(self):
+        """
+        float16 sidecars take float32 points and origins, so LiDAR-range
+        endpoints are not rounded to float16's coarse lattice (3.1 cm at
+        32-64 m) before the shell build and ray walk. The result matches the
+        float32-sidecar run up to float16 rounding of the stored values.
+        """
+        import fvdb as fv
+
+        device = "cuda"
+        voxel_size = 0.05
+        trunc = 3 * voxel_size
+        gen = torch.Generator(device=device).manual_seed(0)
+        dirs = torch.cat(
+            [torch.ones(2000, 1, device=device), 0.05 * torch.randn(2000, 2, device=device, generator=gen)], 1
+        )
+        points = 40.0 * dirs / dirs.norm(dim=1, keepdim=True)
+        origin = torch.zeros(3, device=device)
+        grid = fv.Grid.from_dense(
+            dense_dims=[1, 1, 1], ijk_min=[0, 0, 0], voxel_size=voxel_size, origin=0.0, device=device
+        )
+
+        results = {}
+        for dtype in (torch.float32, torch.float16):
+            zeros = torch.zeros(grid.num_voxels, device=device, dtype=dtype)
+            results[dtype] = grid.integrate_tsdf_from_points(trunc, points, origin, zeros, zeros.clone())
+        g32, t32, w32 = results[torch.float32]
+        g16, t16, w16 = results[torch.float16]
+        self.assertEqual(t16.dtype, torch.float16)
+        self.assertTrue(torch.equal(g16.ijk, g32.ijk))
+        torch.testing.assert_close(w16.float(), w32, atol=0, rtol=0)
+        torch.testing.assert_close(t16.float(), t32, atol=1e-3, rtol=0)
+
+        log16 = torch.zeros(grid.num_voxels, device=device, dtype=torch.float16)
+        log32 = torch.zeros(grid.num_voxels, device=device, dtype=torch.float32)
+        go16, lo16 = grid.integrate_occupancy_from_points(trunc, points, origin, log16)
+        go32, lo32 = grid.integrate_occupancy_from_points(trunc, points, origin, log32)
+        self.assertEqual(lo16.dtype, torch.float16)
+        self.assertTrue(torch.equal(go16.ijk, go32.ijk))
+        torch.testing.assert_close(lo16.float(), lo32, atol=4e-3, rtol=0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for integrate_tsdf_from_points")
     def test_integrate_tsdf_from_points_off_axis_ray_hits_its_voxels(self):
         """
