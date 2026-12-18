@@ -10,6 +10,7 @@
 #include <torch/types.h>
 
 #include <tuple>
+#include <vector>
 
 namespace fvdb {
 namespace detail {
@@ -37,13 +38,13 @@ namespace ops {
 /// @param truncationMargin  World-space truncation distance.
 /// @param points  JaggedTensor [B, N_i, 3] of world-space point
 ///                positions. Each batch item may have a different
-///                `N_i`. Any floating-point dtype, independent of the
+///                `N_i`. fp16, fp32 or fp64, independent of the
 ///                `tsdf` dtype (e.g. fp32 points with fp16 sidecars);
 ///                read in the sidecar's op-math type.
 /// @param sensorOrigins  [B, 3] per-batch sensor origin in world
 ///                       space (one origin per sweep; per-ray
-///                       origins are future work). Any floating-point
-///                       dtype, as for `points`.
+///                       origins are future work). fp16, fp32 or
+///                       fp64, as for `points`.
 /// @param tsdf  JaggedTensor [totalVoxels]: TSDF values on `grid`.
 /// @param weights  JaggedTensor [totalVoxels]: integration weights on
 ///                 `grid`, same dtype as `tsdf`.
@@ -103,8 +104,8 @@ integrateTSDFFromPointsWithFeatures(const c10::intrusive_ptr<GridBatchData> grid
 ///              previous calls.
 /// @param truncationMargin  World-space truncation distance.
 /// @param pointsPerFrame  Per-frame point clouds, `pointsPerFrame[i]`
-///                        is `[N_i, 3]` in world frame, any
-///                        floating-point dtype. Count determines N.
+///                        is `[N_i, 3]` in world frame, fp16, fp32
+///                        or fp64. Count determines N.
 /// @param sensorOrigins  `[N, 3]` per-frame sensor origin in world
 ///                       space, same as the single-frame API
 ///                       accepts a `[batchSize, 3]` tensor.

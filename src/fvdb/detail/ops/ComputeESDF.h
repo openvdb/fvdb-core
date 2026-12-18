@@ -25,7 +25,7 @@ namespace ops {
 ///
 ///   - `dilateGrid`  (once, by `ceil(max_distance / voxel_size) + 1`) to
 ///     allocate the ESDF support band around the TSDF zero-crossing shell.
-///   - A custom VBM-stencil kernel, launched N times, that reads each
+///   - A custom VBM-stencil kernel, launched once per sweep, that reads each
 ///     voxel's 26-neighbourhood and computes
 ///     `|d'| = |d_n| + ||offset|| * voxel_size`
 ///     against the current magnitude. Observed voxels

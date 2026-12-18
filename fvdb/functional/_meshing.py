@@ -473,7 +473,8 @@ def integrate_tsdf_from_points_batch(
     Args:
         grid (GridBatch): The grid batch defining the TSDF topology.
         truncation_distance (float): TSDF truncation distance.
-        points (JaggedTensor): Per-batch LiDAR points, shape ``[B, N_i, 3]``.
+        points (JaggedTensor): Per-batch LiDAR points, shape ``[B, N_i, 3]``;
+            float16, float32 or float64, independent of ``tsdf``.
         sensor_origins (torch.Tensor): ``[B, 3]`` per-batch sensor origin.
         tsdf (JaggedTensor): Current TSDF values.
         weights (JaggedTensor): Current integration weights.
@@ -522,7 +523,8 @@ def integrate_tsdf_from_points_single(
     Args:
         grid (Grid): The single grid defining the TSDF topology.
         truncation_distance (float): TSDF truncation distance.
-        points (torch.Tensor): ``[N, 3]`` world-space point cloud.
+        points (torch.Tensor): ``[N, 3]`` world-space point cloud; float16,
+            float32 or float64, independent of ``tsdf``.
         sensor_origin (torch.Tensor): ``[3]`` world-space sensor origin.
         tsdf (torch.Tensor): Current TSDF values.
         weights (torch.Tensor): Current integration weights.
@@ -593,7 +595,8 @@ def integrate_tsdf_from_points_frames_single(
         grid (Grid): Initial grid (may be empty / seed).
         truncation_distance (float): TSDF truncation distance.
         points_per_frame (list[torch.Tensor]): Length-N list; each
-            entry is ``[N_i, 3]`` world-frame points.
+            entry is ``[N_i, 3]`` world-frame points (float16, float32 or
+            float64, independent of ``tsdf``).
         sensor_origins (torch.Tensor): ``[N, 3]`` per-frame sensor
             origins in world frame.
         tsdf (torch.Tensor): ``[num_voxels]`` current TSDF values.
@@ -694,7 +697,8 @@ def integrate_occupancy_from_points_single(
         grid: Input grid (topology grows via the point-shell union).
         truncation_distance: Width of the hit band around each point
             endpoint, and the shell-allocator dilation distance.
-        points: ``[N, 3]`` world-frame point cloud.
+        points: ``[N, 3]`` world-frame point cloud; float16, float32 or
+            float64, independent of ``log_odds``.
         sensor_origin: ``[3]`` or ``[1, 3]`` world-frame sensor origin.
         log_odds: ``[num_voxels]`` current log-odds sidecar.
         log_odds_hit: Increment per hit observation.

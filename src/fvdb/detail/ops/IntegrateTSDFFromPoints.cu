@@ -173,6 +173,8 @@ rayWalkIntegrateKernel(const fvdb::BatchGridAccessor unionGridAcc,
     using MathT = at::opmath_type<ScalarDataType>;
     using Vec3T = nanovdb::math::Vec3<MathT>;
     using RayT  = nanovdb::math::Ray<MathT>;
+    static_assert(std::is_same_v<AccumT, MathT>,
+                  "points, origins and accumulators use the sidecar's op-math type");
 
     const int64_t totalPoints = pointsAcc.elementCount();
     const int64_t pointIdx    = blockIdx.x * blockDim.x + threadIdx.x;
@@ -317,6 +319,8 @@ rayWalkIntegrateKernel(const fvdb::BatchGridAccessor unionGridAcc,
 template <typename FeatureDataType, typename FeatureAccumT>
 __device__ inline FeatureDataType
 featureFromAccum(const FeatureAccumT value) {
+    static_assert(std::is_floating_point_v<FeatureAccumT>,
+                  "feature accumulators are floating point");
     if constexpr (std::is_integral_v<FeatureDataType>) {
         const FeatureAccumT lo =
             static_cast<FeatureAccumT>(std::numeric_limits<FeatureDataType>::min());
@@ -356,7 +360,12 @@ blendAccumulatorsKernel(const int64_t totalVoxels,
     const AccumT oldW = static_cast<AccumT>(outWeightsAcc[idx]);
     const AccumT oldT = static_cast<AccumT>(outTsdfAcc[idx]);
     const AccumT w    = oldW + sumW;
-    outTsdfAcc[idx]   = static_cast<ScalarDataType>((oldT * oldW + sumTsdfAcc[idx]) / w);
+    if (!(w > AccumT(0))) {
+        // Only a negative input weight can cancel this call's samples; keep
+        // the carried-forward values rather than divide by zero.
+        return;
+    }
+    outTsdfAcc[idx] = static_cast<ScalarDataType>((oldT * oldW + sumTsdfAcc[idx]) / w);
     // A voxel crossed by many rays can exceed the sidecar dtype's range (65504
     // for fp16); saturate rather than store inf, which would turn the next
     // frame's tsdf * weight into NaN.
@@ -378,8 +387,8 @@ blendAccumulatorsKernel(const int64_t totalVoxels,
 //
 // Given an already-merged union grid plus the new input (points +
 // features), run the three-kernel pipeline above. Sequestered into a
-// helper so the two public entry points (with / without features)
-// share everything except input validation.
+// helper so the public entry points (single frame, with features, and
+// the per-frame loop) share everything except input validation.
 // -------------------------------------------------------------------------
 
 #define DISPATCH_FEATURE_TYPE_LIDAR(SCALAR, FEAT_TYPE, ...)             \
@@ -511,8 +520,8 @@ doIntegrateFromPoints(const double truncationMargin,
                 }
 
                 // Step 2: ray-walk every point and accumulate. Points and
-                // origins are read in the op-math type, whatever dtype the
-                // caller passed: fp16 sidecars can take fp32 world
+                // origins are read in the op-math type, whichever of fp16,
+                // fp32 or fp64 the caller passed: fp16 sidecars can take fp32 world
                 // coordinates, which keep LiDAR-range endpoints off fp16's
                 // coarse lattice (1.6 cm spacing at 16-32 m).
                 const auto mathDtype         = c10::CppTypeToScalarType<accum_t>::value;
@@ -523,9 +532,7 @@ doIntegrateFromPoints(const double truncationMargin,
                 auto pointsAcc = pointsM.packed_accessor64<accum_t, 2, torch::RestrictPtrTraits>();
                 auto sensorAcc = originsM.packed_accessor64<accum_t, 2, torch::RestrictPtrTraits>();
                 auto pointFeaturesAcc =
-                    hasFeatures
-                        ? pointFeatures.packed_accessor64<feature_t, 2, torch::RestrictPtrTraits>()
-                        : pointFeatures.packed_accessor64<feature_t, 2, torch::RestrictPtrTraits>();
+                    pointFeatures.packed_accessor64<feature_t, 2, torch::RestrictPtrTraits>();
                 const int64_t totalPoints = points.jdata().size(0);
                 if (totalPoints > 0) {
                     const int64_t blocks = GET_BLOCKS(totalPoints, DEFAULT_BLOCK_DIM);
@@ -585,6 +592,13 @@ buildUnionGrid(const c10::intrusive_ptr<GridBatchData> &baseGrid,
     return mergeGrids(*baseGrid, *pointShell);
 }
 
+// Point and origin dtypes the truncation-shell builder and the kernels
+// handle; they need not match the sidecar dtype.
+bool
+isPointDtype(const c10::ScalarType dtype) {
+    return dtype == torch::kHalf || dtype == torch::kFloat || dtype == torch::kDouble;
+}
+
 // Common input validation for both public entry points.
 void
 checkCommonInputs(const c10::intrusive_ptr<GridBatchData> &grid,
@@ -632,12 +646,15 @@ checkCommonInputs(const c10::intrusive_ptr<GridBatchData> &grid,
     TORCH_CHECK_TYPE(tsdf.is_floating_point(), "tsdf must be a floating-point dtype");
     TORCH_CHECK_TYPE(weights.scalar_type() == tsdf.scalar_type(),
                      "weights dtype must match tsdf dtype");
-    // Points and origins may use any floating-point dtype, independent of
-    // the sidecar dtype (e.g. fp32 coordinates with fp16 sidecars); the
-    // kernel reads them in the sidecar's op-math type.
-    TORCH_CHECK_TYPE(points.is_floating_point(), "points must be a floating-point dtype");
-    TORCH_CHECK_TYPE(sensorOrigins.is_floating_point(),
-                     "sensorOrigins must be a floating-point dtype");
+    // Points and origins may be fp16, fp32 or fp64, independent of the
+    // sidecar dtype (e.g. fp32 coordinates with fp16 sidecars); the kernel
+    // reads them in the sidecar's op-math type.
+    TORCH_CHECK_TYPE(isPointDtype(points.scalar_type()),
+                     "points must be float16, float32 or float64; got ",
+                     points.scalar_type());
+    TORCH_CHECK_TYPE(isPointDtype(sensorOrigins.scalar_type()),
+                     "sensorOrigins must be float16, float32 or float64; got ",
+                     sensorOrigins.scalar_type());
     TORCH_CHECK_VALUE(tsdf.numel() == grid->totalVoxels(),
                       "tsdf size (",
                       tsdf.numel(),
@@ -803,10 +820,11 @@ integrateTSDFFromPointsFrames(const c10::intrusive_ptr<GridBatchData> grid,
                           "pointsPerFrame[",
                           i,
                           "] must be on the same device as tsdf");
-        TORCH_CHECK_TYPE(ptsTensor.is_floating_point(),
+        TORCH_CHECK_TYPE(isPointDtype(ptsTensor.scalar_type()),
                          "pointsPerFrame[",
                          i,
-                         "] must be a floating-point dtype");
+                         "] must be float16, float32 or float64; got ",
+                         ptsTensor.scalar_type());
 
         // Wrap the [N_i, 3] tensor as a batch-1 JaggedTensor to reuse
         // the existing buildUnionGrid + doIntegrateFromPoints helpers

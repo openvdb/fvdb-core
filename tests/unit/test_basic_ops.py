@@ -2596,6 +2596,21 @@ class TestBasicOps(unittest.TestCase):
         expected = (tsdf[carved] * weights[carved] + 1) / (weights[carved] + 1)
         torch.testing.assert_close(new_tsdf[idx[carved]], expected)
 
+        # A negative input weight that cancels this call's samples leaves
+        # the voxel as it was instead of dividing by zero.
+        neg_weights = torch.full_like(weights, -1.0)
+        _, neg_tsdf, neg_w = grid.integrate_tsdf_from_points(
+            truncation_distance=trunc,
+            points=torch.tensor([[R, 0.0, 0.0]], device=device),
+            sensor_origin=torch.zeros(3, device=device),
+            tsdf=tsdf,
+            weights=neg_weights,
+            carve_free_space=True,
+        )
+        self.assertTrue(bool(torch.isfinite(neg_tsdf).all()))
+        torch.testing.assert_close(neg_tsdf[idx[carved]], tsdf[carved], atol=0, rtol=0)
+        torch.testing.assert_close(neg_w[idx[carved]], neg_weights[carved], atol=0, rtol=0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for integrate_*_from_points")
     def test_integrate_from_points_accepts_float32_points_with_float16_sidecars(self):
         """
@@ -3004,6 +3019,14 @@ class TestBasicOps(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             grid.integrate_occupancy_from_points_frames(trunc, [points], torch.zeros(1, 3, device=device), short)
+        # Points and origins may be fp16 / fp32 / fp64; other float dtypes are
+        # rejected up front rather than failing in the shell builder.
+        with self.assertRaises(TypeError):
+            grid.integrate_tsdf_from_points(
+                trunc, points.bfloat16(), torch.zeros(3, device=device), zeros, zeros.clone()
+            )
+        with self.assertRaises(TypeError):
+            grid.integrate_occupancy_from_points(trunc, points.bfloat16(), torch.zeros(3, device=device), zeros.clone())
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for integrate_*_from_points")
     def test_integrate_from_points_skips_non_finite_points(self):
@@ -3333,6 +3356,8 @@ class TestBasicOps(unittest.TestCase):
         H, W = 48, 48
         voxel_size = 0.05
         trunc = 0.15
+        dense_dims = [24, 24, 24]
+        ijk_min = [-12, -12, -12]
 
         K = torch.eye(3, device=device).unsqueeze(0).repeat(N, 1, 1)
         K[:, 0, 0] = K[:, 1, 1] = 24.0
@@ -3347,8 +3372,8 @@ class TestBasicOps(unittest.TestCase):
         outputs = {}
         for dtype in (torch.float32, torch.float16):
             grid = fv.Grid.from_dense(
-                [24, 24, 24],
-                [-12, -12, -12],
+                dense_dims,
+                ijk_min,
                 voxel_size=voxel_size,
                 device=device,
             )
@@ -3392,7 +3417,7 @@ class TestBasicOps(unittest.TestCase):
         # isolates the fp16 dispatch: rounding the depth and poses alone moves
         # some voxel projections into a neighbouring pixel, so a few percent
         # of voxels differ from the unrounded fp32 run by up to the full band.
-        g = fv.Grid.from_dense([24, 24, 24], [-12, -12, -12], voxel_size=voxel_size, device=device)
+        g = fv.Grid.from_dense(dense_dims, ijk_min, voxel_size=voxel_size, device=device)
         zeros = torch.zeros(g.num_voxels, device=device)
         g_ref, t_ref, w_ref = g.integrate_tsdf_frames(
             truncation_distance=trunc,

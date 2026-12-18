@@ -7,10 +7,11 @@
 // Composition pattern:
 //
 //    esdfGrid = dilateGrid(tsdfGrid, K = ceil(R / vs) + 1)     // topology
-//    esdf    = torch.full(|esdfGrid|, +R + sentinel)           // sidecar
-//    esdfSeed(tsdfGrid, tsdf, weights, truncDist, esdfGrid, esdf)
+//    esdf     = torch.full(|esdfGrid|, +sentinel)              // sidecar
+//    observedSign = torch.zeros(|esdfGrid|, int8)
+//    esdfSeed(tsdfGrid, tsdf, weights, truncDist, esdfGrid, esdf, observedSign)
 //    for sweep in range(2 * K + 4):                            // 26-N stencil
-//        esdfSweep(esdfGrid, esdf_in, esdf_out, voxelSize)
+//        esdfSweep(esdfGrid, esdf_in, esdf_out, observedSign, voxelSize)
 //        swap(esdf_in, esdf_out)
 //        if nothing changed: break
 //    esdf.clamp_(-R, +R)
@@ -438,8 +439,9 @@ esdfSweepPerLeafKernel(nanovdb::NanoGrid<nanovdb::ValueOnIndex> *__restrict__ es
 }
 
 // -----------------------------------------------------------------------
-// Shared sweep-and-finalize helper. Runs N = 2*dilateAmount + 4 sweeps
-// of the chosen iteration kernel (VBM or per-leaf-slot), then clamps
+// Shared sweep-and-finalize helper. Runs up to 2*dilateAmount + 4 sweeps
+// of the chosen iteration kernel (VBM or per-leaf-slot), stopping early
+// once a sweep changes nothing, then clamps
 // magnitudes to [-maxDist, +maxDist], then optionally prunes voxels
 // still saturated at the cap.
 //
@@ -915,7 +917,7 @@ computeESDFIncremental(const GridBatchData &gridBatch,
     // (2) A surviving prev value at e.g. `-max_distance + epsilon`
     //     (|d| < max_distance so it survives this reset) would,
     //     without the propagation cap in `esdfSweepBody`, cascade its
-    //     negative sign arbitrarily far via the 18-sweep chain. The
+    //     negative sign arbitrarily far across successive sweeps. The
     //     `candAbs >= maxDistance` guard in the sweep kernel now
     //     prevents this; here we just normalize the "exactly-at-cap"
     //     boundary values to the sentinel of the same sign, so they don't

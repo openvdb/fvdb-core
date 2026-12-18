@@ -168,7 +168,7 @@ def test_spherical_analytic_accuracy(device):
 
 @pytest.mark.parametrize("device", ["cuda"])
 def test_spherical_inside_outside_signs(device):
-    """Sign of ESDF should match sign of ``(|xyz| - radius)``  --
+    """Sign of ESDF should match sign of ``(|xyz| - radius)`` --
     inside strictly negative, outside strictly positive -- on every
     voxel the wavefront actually reached. Unreached voxels (more than
     ``max_distance`` from the seed band) clamp to ``+max_distance``

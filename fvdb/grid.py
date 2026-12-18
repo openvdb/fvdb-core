@@ -2110,8 +2110,8 @@ class Grid:
 
         Args:
             truncation_distance (float): TSDF truncation distance.
-            points (torch.Tensor): ``[N, 3]`` world-space point cloud. Any
-                floating-point dtype; it need not match ``tsdf`` (use float32
+            points (torch.Tensor): ``[N, 3]`` world-space point cloud,
+                float16, float32 or float64; it need not match ``tsdf`` (use float32
                 points with float16 sidecars at long sensor ranges).
             sensor_origin (torch.Tensor): ``[3]`` world-space sensor origin
                 (per-frame; per-ray sensor origins are a future extension).
@@ -2244,8 +2244,8 @@ class Grid:
         Args:
             truncation_distance (float): Width of the hit band around
                 each point endpoint, and the shell-allocator dilation.
-            points (torch.Tensor): ``[N, 3]`` world-frame point cloud. Any
-                floating-point dtype; it need not match ``log_odds``.
+            points (torch.Tensor): ``[N, 3]`` world-frame point cloud,
+                float16, float32 or float64; it need not match ``log_odds``.
             sensor_origin (torch.Tensor): ``[3]`` or ``[1, 3]``
                 world-frame sensor origin.
             log_odds (torch.Tensor): ``[num_voxels]`` current

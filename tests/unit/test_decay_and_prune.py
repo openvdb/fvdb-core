@@ -122,7 +122,7 @@ def test_prune_drops_below_threshold(device):
 
 @pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_extra_sidecars_stay_in_sync(device):
-    """The pruned grid and all extra_sidecars must share the same mask  --
+    """The pruned grid and all extra_sidecars must share the same mask --
     voxel i in the output corresponds to the same voxel across all
     output tensors."""
     g, tsdf, weights, features = _make_grid_with_sidecars(device=device)

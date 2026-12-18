@@ -132,16 +132,9 @@ def test_grow_disjoint_appends(device):
 
 @pytest.mark.parametrize("device", ["cuda"])
 def test_grow_overlap_only_preserves_values(device):
-    """Full-overlap grow must preserve sidecar values exactly (even
-    if the implementation chooses to reallocate + re-inject).
-
-    Historical note: this test used to require `data_ptr() ==` to
-    pin the fast-path reuse-of-tensors. That fast path was disabled
-    in `PersistentTSDFState::growFromGrid` after it produced semantic
-    divergence vs the sequential TSDF path. The VALUES survive in either
-    case, which is the actual load-bearing invariant -- the data_ptr
-    identity was a proxy for "no extra work", not the contract we
-    were trying to guarantee.
+    """Full-overlap grow must preserve sidecar values exactly, even
+    if the implementation reallocates and re-injects. Tensor identity
+    (``data_ptr``) is not part of the contract.
     """
     g, st = _seed_state(device=device)
     n_before = st.active_voxel_count

@@ -85,16 +85,17 @@ using GridT = nanovdb::ValueOnIndex;
 // semantics and avoids per-write atomicMin/Max complexity.
 // -------------------------------------------------------------------------
 
-template <typename ScalarT, typename AccumT>
+// MathT is the op-math type of the log-odds dtype: points, origins and the
+// log-odds accumulator are all read and written in it.
+template <typename MathT>
 __global__ void
 rayWalkLogOddsKernel(const fvdb::BatchGridAccessor unionGridAcc,
-                     const fvdb::JaggedRAcc64<AccumT, 2> pointsAcc,
-                     const fvdb::TorchRAcc64<AccumT, 2> sensorOriginsAcc,
+                     const fvdb::JaggedRAcc64<MathT, 2> pointsAcc,
+                     const fvdb::TorchRAcc64<MathT, 2> sensorOriginsAcc,
                      const double truncationMargin,
                      const double logOddsHit,
                      const double logOddsMiss,
-                     fvdb::TorchRAcc64<AccumT, 1> logOddsAccumAcc) {
-    using MathT = at::opmath_type<ScalarT>;
+                     fvdb::TorchRAcc64<MathT, 1> logOddsAccumAcc) {
     using Vec3T = nanovdb::math::Vec3<MathT>;
     using RayT  = nanovdb::math::Ray<MathT>;
 
@@ -105,12 +106,12 @@ rayWalkLogOddsKernel(const fvdb::BatchGridAccessor unionGridAcc,
 
     const fvdb::JIdxType batchIdx = pointsAcc.batchIdx(pointIdx);
 
-    const Vec3T originWorld(static_cast<MathT>(sensorOriginsAcc[batchIdx][0]),
-                            static_cast<MathT>(sensorOriginsAcc[batchIdx][1]),
-                            static_cast<MathT>(sensorOriginsAcc[batchIdx][2]));
-    const Vec3T endpointWorld(static_cast<MathT>(pointsAcc.data()[pointIdx][0]),
-                              static_cast<MathT>(pointsAcc.data()[pointIdx][1]),
-                              static_cast<MathT>(pointsAcc.data()[pointIdx][2]));
+    const Vec3T originWorld(sensorOriginsAcc[batchIdx][0],
+                            sensorOriginsAcc[batchIdx][1],
+                            sensorOriginsAcc[batchIdx][2]);
+    const Vec3T endpointWorld(pointsAcc.data()[pointIdx][0],
+                              pointsAcc.data()[pointIdx][1],
+                              pointsAcc.data()[pointIdx][2]);
     Vec3T dirWorld         = endpointWorld - originWorld;
     const MathT rangeWorld = dirWorld.length();
     if (!isfinite(rangeWorld) || rangeWorld < MathT(1e-8))
@@ -173,7 +174,7 @@ rayWalkLogOddsKernel(const fvdb::BatchGridAccessor unionGridAcc,
 
         const int64_t writeOffset =
             voxelOffsetBase + static_cast<int64_t>(acc.getValue(voxIjk)) - 1;
-        atomAdd(&logOddsAccumAcc[writeOffset], static_cast<AccumT>(logOddsDelta));
+        atomAdd(&logOddsAccumAcc[writeOffset], logOddsDelta);
     }
 }
 
@@ -225,8 +226,9 @@ doIntegrateOccupancyFromPoints(const double truncationMargin,
             using accum_t              = at::opmath_type<scalar_t>;
             torch::Tensor logOddsAccum = outLogOdds.to(c10::CppTypeToScalarType<accum_t>::value);
             const auto stream          = at::cuda::getCurrentCUDAStream();
-            // Points and origins are read in the op-math type, whatever dtype
-            // the caller passed, so fp16 log-odds can take fp32 coordinates.
+            // Points and origins are read in the op-math type, whichever of
+            // fp16, fp32 or fp64 the caller passed, so fp16 log-odds can take
+            // fp32 coordinates.
             const auto mathDtype         = c10::CppTypeToScalarType<accum_t>::value;
             const JaggedTensor pointsM   = points.scalar_type() == mathDtype
                                                ? points
@@ -237,15 +239,14 @@ doIntegrateOccupancyFromPoints(const double truncationMargin,
             const int64_t totalPoints = points.jdata().size(0);
             if (totalPoints > 0) {
                 const int64_t blocks = GET_BLOCKS(totalPoints, DEFAULT_BLOCK_DIM);
-                rayWalkLogOddsKernel<scalar_t, accum_t>
-                    <<<blocks, DEFAULT_BLOCK_DIM, 0, stream.stream()>>>(
-                        unionGrid.deviceAccessor(),
-                        pointsAcc,
-                        sensorAcc,
-                        truncationMargin,
-                        logOddsHit,
-                        logOddsMiss,
-                        logOddsAccum.packed_accessor64<accum_t, 1, torch::RestrictPtrTraits>());
+                rayWalkLogOddsKernel<accum_t><<<blocks, DEFAULT_BLOCK_DIM, 0, stream.stream()>>>(
+                    unionGrid.deviceAccessor(),
+                    pointsAcc,
+                    sensorAcc,
+                    truncationMargin,
+                    logOddsHit,
+                    logOddsMiss,
+                    logOddsAccum.packed_accessor64<accum_t, 1, torch::RestrictPtrTraits>());
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             }
             logOddsAccum.clamp_(logOddsMin, logOddsMax);
@@ -263,6 +264,13 @@ buildUnionGrid(const c10::intrusive_ptr<GridBatchData> &baseGrid,
                double truncationMargin) {
     auto pointShell = buildPointTruncationShell(points, *baseGrid, truncationMargin);
     return mergeGrids(*baseGrid, *pointShell);
+}
+
+// Point and origin dtypes the truncation-shell builder and the kernels
+// handle; they need not match the sidecar dtype.
+bool
+isPointDtype(const c10::ScalarType dtype) {
+    return dtype == torch::kHalf || dtype == torch::kFloat || dtype == torch::kDouble;
 }
 
 void
@@ -299,11 +307,14 @@ checkCommonInputs(const c10::intrusive_ptr<GridBatchData> &grid,
     TORCH_CHECK_VALUE(logOdds.num_outer_lists() == grid->batchSize(),
                       "logOdds batch size mismatch");
     TORCH_CHECK_TYPE(logOdds.is_floating_point(), "logOdds must be a floating-point dtype");
-    // Points and origins may use any floating-point dtype, independent of
-    // the logOdds dtype; the kernel reads them in logOdds' op-math type.
-    TORCH_CHECK_TYPE(points.is_floating_point(), "points must be a floating-point dtype");
-    TORCH_CHECK_TYPE(sensorOrigins.is_floating_point(),
-                     "sensorOrigins must be a floating-point dtype");
+    // Points and origins may be fp16, fp32 or fp64, independent of the
+    // logOdds dtype; the kernel reads them in logOdds' op-math type.
+    TORCH_CHECK_TYPE(isPointDtype(points.scalar_type()),
+                     "points must be float16, float32 or float64; got ",
+                     points.scalar_type());
+    TORCH_CHECK_TYPE(isPointDtype(sensorOrigins.scalar_type()),
+                     "sensorOrigins must be float16, float32 or float64; got ",
+                     sensorOrigins.scalar_type());
     TORCH_CHECK_VALUE(logOdds.rdim() == 1,
                       "logOdds must be 1-D [totalVoxels]; got ",
                       logOdds.rdim(),
@@ -413,10 +424,11 @@ integrateOccupancyFromPointsFrames(const c10::intrusive_ptr<GridBatchData> grid,
                           "pointsPerFrame[",
                           i,
                           "] must be on the same device as logOdds");
-        TORCH_CHECK_TYPE(ptsTensor.is_floating_point(),
+        TORCH_CHECK_TYPE(isPointDtype(ptsTensor.scalar_type()),
                          "pointsPerFrame[",
                          i,
-                         "] must be a floating-point dtype");
+                         "] must be float16, float32 or float64; got ",
+                         ptsTensor.scalar_type());
 
         JaggedTensor ptsJagged = JaggedTensor(std::vector<torch::Tensor>{ptsTensor});
         torch::Tensor originI  = sensorOrigins.narrow(0, i, 1).contiguous();
