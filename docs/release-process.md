@@ -81,8 +81,11 @@ Run from a clean, up-to-date checkout of `main`:
 
 This will:
 1. Create `release/v0.4` from current `main`
-2. Set the version to `0.4.0` on the release branch (both `pyproject.toml`
-   and `fvdb_core_stable_version` in `docs/conf.py`)
+2. Set the version to `0.4.0` on the release branch: `pyproject.toml`, and
+   the docs via `devtools/update-doc-versions.sh` with the branch's
+   `.github/versions.json` -- `fvdb_core_stable_version` plus the released
+   PyTorch/CUDA/Python versions in `docs/conf.py`, and the removal of the
+   0.4 "pre-release" marker in `docs/installation.rst`
 3. Bump `main` to `0.5.0.dev0`
 4. Push both branches to `upstream`
 5. Open a **draft** PR from `release/v0.4` into `main` (tracks burndown;
@@ -111,6 +114,12 @@ Once the release branch exists, PR targeting rules change:
   `main`, but the content will be nearly identical and easy to resolve.
 - **New features** continue targeting `main` as usual.
 
+If `.github/versions.json` changes on the release branch during burndown
+(for example a PyTorch bump), re-run
+`devtools/update-doc-versions.sh 0.4.0 --versions-json .github/versions.json`
+on the release branch in the same PR. `finish-release.sh` refuses to tag a
+release branch whose docs don't match.
+
 ### Code Freeze
 
 Tighten branch protection on `release/v0.4`:
@@ -129,16 +138,17 @@ On release day:
 
 This will:
 1. Verify the publish workflow passed on the release branch
-2. Tag `v0.4.0` on the HEAD of `release/v0.4`
-3. Push the tag
-4. Create `adopt/v0.4` from `release/v0.4` with a commit that sets the
+2. Verify the docs on the release branch match what
+   `update-doc-versions.sh` would write for `0.4.0` (stops before tagging
+   if not)
+3. Tag `v0.4.0` on the HEAD of `release/v0.4`
+4. Push the tag
+5. Create `adopt/v0.4` from `release/v0.4` with a commit that sets the
    version in `pyproject.toml` to match `main` (e.g. `0.5.0.dev0`)
-5. Push `adopt/v0.4`
-6. Close the draft release PR
-7. Open a new PR from `adopt/v0.4` into `main`
-8. Create a GitHub Release (triggers the publish workflow)
-9. Trigger the `sync-doc-version.yml` workflow to create a PR updating
-   `docs/conf.py` to the new release version
+6. Push `adopt/v0.4`
+7. Close the draft release PR
+8. Open a new PR from `adopt/v0.4` into `main`
+9. Create a GitHub Release (triggers the publish workflow)
 
 After the script finishes, **merge the adopt PR** once CI passes. Use a
 merge commit (not squash) to preserve the release branch history on `main`.
@@ -148,13 +158,8 @@ as the base for future hotfix releases.
 Creating the GitHub Release triggers Read the Docs to build versioned
 documentation for the new tag automatically. The `/en/stable/` alias updates
 to point to the highest semver tag. No separate documentation deployment
-step is needed.
-
-Optionally, **merge the doc version sync PR** created by
-`sync-doc-version.yml`. This updates `fvdb_core_stable_version` in
-`docs/conf.py` on `main`, which affects install command examples shown on
-the `/en/latest/` docs build. This is not urgent since versioned docs are
-built directly from the tag.
+step is needed. The adopt merge carries the release-branch docs snapshot to
+`main`, which updates the install examples on `/en/latest/`.
 
 Use `--remote origin` to target a different remote.
 Use `--dry-run` to preview without making changes.
@@ -189,12 +194,15 @@ already be on `main` (the commits for the hotfix should have been cherry-picked 
    ```bash
    ./devtools/finish-release.sh 0.4.1
    ```
-   This tags `v0.4.1`, creates a GitHub Release, and triggers the
-   `sync-doc-version.yml` workflow to update `docs/conf.py`.
+   This checks the release-branch docs, tags `v0.4.1`, and creates a
+   GitHub Release. If `0.4.1` is newer than the stable version in `main`'s
+   docs, it also pushes a `docs/stable-version-0.4.1` branch off `main`
+   with the `update-doc-versions.sh` changes and opens a PR. A hotfix of an
+   older series (e.g. `0.3.2` after `0.4.0`) leaves `main`'s docs alone.
 
-5. **Optionally merge the doc version sync PR** once CI passes. This
-   updates install examples on `/en/latest/` but is not required for
-   the versioned tag docs, which RTD builds automatically.
+5. **Merge the docs PR** (if one was opened) once CI passes. This updates
+   install examples on `/en/latest/`; the versioned tag docs are built by
+   RTD from the tag.
 
 ## GitHub Branch Protection
 
@@ -214,7 +222,7 @@ During code freeze, additionally:
 | Script | Purpose |
 |--------|---------|
 | `devtools/start-release.sh` | Create release branch (or prepare hotfix), bump versions, open PR |
-| `devtools/finish-release.sh` | Tag release, create adopt branch + PR (minor only), create GitHub Release |
+| `devtools/finish-release.sh` | Check release-branch docs, tag release, create adopt branch + PR (minor) or docs PR on `main` (hotfix), create GitHub Release |
 | `devtools/test-release-scripts.sh` | End-to-end tests for the release scripts (including hotfix) |
 
 All scripts support `--help`, `--dry-run`, and `--remote <name>` flags.
@@ -231,6 +239,12 @@ To release fvdb-reality-capture, run the scripts from inside that repo:
 cd /path/to/fvdb-reality-capture
 /path/to/fvdb-core/devtools/start-release.sh 0.4.0
 ```
+
+The released PyTorch/CUDA/Python versions written into the docs describe the
+fvdb-core release, so the scripts always read them from the fvdb-core
+checkout they live in: its `v0.4.0` tag if present, else its
+`release/v0.4` branch (local, `upstream/` or `origin/`). Start and finish
+fvdb-core first and keep that checkout fetched.
 
 ## Automated Release Validation
 
@@ -297,10 +311,6 @@ is:
    (PATCH > 0), reusing the same release branch rather than creating
    separate hotfix branches.
 
-4. **Optionally merge the doc version sync PRs** created by
-   `sync-doc-version.yml`. This updates install examples on `/en/latest/`
-   but is not required since Read the Docs builds versioned docs from
-   each tag directly.
 
 `finish-release.sh` checks that the latest `publish.yml` run on the release
 branch succeeded before proceeding. If the workflow failed or hasn't run, it
@@ -326,15 +336,14 @@ with automatic version management:
 - **Version switcher**: RTD provides a built-in flyout menu on every page
   for switching between versions.
 
-The `sync-doc-version.yml` workflow keeps `fvdb_core_stable_version` in
-`docs/conf.py` in sync with the latest GitHub Release. This variable drives
-install command examples shown in the documentation. The workflow runs:
+The stable-release block in `docs/conf.py` (`fvdb_core_stable_version`
+and the released PyTorch/CUDA/Python versions) drives the install command
+examples, and `docs/installation.rst` marks unreleased minor versions as
+"pre-release". `devtools/update-doc-versions.sh` maintains both, and the
+release scripts run it so that no workflow needs permission to open PRs:
 
-- **Nightly** (cron schedule) as a safety net
-- **On demand** via `workflow_dispatch`, triggered automatically by
-  `finish-release.sh` after creating a GitHub Release
-
-When the doc version is out of date, the workflow creates (or updates) a PR
-on the `auto/sync-doc-version` branch using `devtools/update-doc-versions.sh`.
-Merging this PR triggers an RTD rebuild of `/en/latest/` to pick up the
-updated install examples.
+- `start-release.sh` runs it on the release branch, so the tag RTD builds
+  `/en/stable/` from is already correct, and the adopt merge carries the
+  same changes to `main` (`/en/latest/`).
+- `finish-release.sh` refuses to tag if the release-branch docs are stale,
+  and for hotfixes opens a PR updating `main`'s docs.

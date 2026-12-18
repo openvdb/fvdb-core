@@ -3,7 +3,7 @@ channels:
   - conda-forge
   - nodefaults
 dependencies:
-  - blas=*=mkl
+  - libblas=*=*mkl
   - ca-certificates
   - certifi
   - cmake
@@ -30,7 +30,7 @@ dependencies:
   - python=3.12
   # The build string labels this metapackage only. cuda-version selects the
   # CUDA build of pytorch itself.
-  - pytorch-gpu=2.14.1=cuda134*
+  - pytorch-gpu=2.15.0=cuda134*
   - scikit-build-core
   - setuptools>=68.2.2
   - sphinx_rtd_theme

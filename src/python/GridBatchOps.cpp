@@ -52,6 +52,7 @@
 // Meshing / TSDF
 #include <fvdb/detail/ops/ComputeESDF.h>
 #include <fvdb/detail/ops/DirtyMaskFromSidecars.h>
+#include <fvdb/detail/ops/DualContour.h>
 #include <fvdb/detail/ops/IntegrateOccupancyFromPoints.h>
 #include <fvdb/detail/ops/IntegrateTSDF.h>
 #include <fvdb/detail/ops/IntegrateTSDFFromPoints.h>
@@ -479,6 +480,14 @@ bind_grid_batch_ops(py::module &m) {
 
     m.def(
         "marching_cubes", &ops::marchingCubes, py::arg("grid"), py::arg("field"), py::arg("level"));
+
+    m.def("dual_contour",
+          &ops::dualContour,
+          py::arg("grid"),
+          py::arg("field"),
+          py::arg("level"),
+          py::arg("reduce"),
+          py::arg("adaptivity"));
 
     m.def("reinitialize_sdf",
           &ops::reinitializeSdf,

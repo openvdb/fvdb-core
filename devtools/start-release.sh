@@ -13,6 +13,8 @@ set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" \
     || { echo "error: must be run from inside a git repository" >&2; exit 1; }
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CORE_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 # --- defaults ----------------------------------------------------------------
 REMOTE="upstream"
@@ -112,6 +114,27 @@ previous_patch_tag() {
     echo "v${major}.${minor}.$((patch - 1))"
 }
 
+# Snapshot the release into the docs: fvdb_core_stable_version plus, when the
+# branch has .github/versions.json, the released torch/CUDA/Python versions and
+# the removal of this minor version's pre-release marker. Doing this on the
+# release branch means the tag (which Read the Docs builds /en/stable/ from)
+# already carries the right install commands, and the adopt merge carries them
+# to main.
+#
+# The torch/CUDA/Python versions describe the fvdb-core release, so they are
+# always read from the fvdb-core checkout this script lives in -- also when
+# releasing another repo such as fvdb-reality-capture.
+update_docs() {
+    local script="$1"
+    "$script" "$VERSION" --release-metadata "$CORE_ROOT"
+}
+
+# Stage the files that set_version and update-doc-versions.sh may change.
+# Tracked files only, so stray untracked files under docs/ are never added.
+stage_version_files() {
+    git add -u -- pyproject.toml docs
+}
+
 # --- argument parsing ---------------------------------------------------------
 VERSION=""
 while [[ $# -gt 0 ]]; do
@@ -177,8 +200,6 @@ if $IS_HOTFIX; then
         fi
     fi
 
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
     # The release branch may predate devtools/ scripts, so save a copy of
     # companion scripts before the checkout replaces the working tree.
     _HOTFIX_TMPDIR="$(mktemp -d)"
@@ -199,12 +220,11 @@ if $IS_HOTFIX; then
         fi
 
         if [[ -x "$_HOTFIX_TMPDIR/update-doc-versions.sh" ]]; then
-            "$_HOTFIX_TMPDIR/update-doc-versions.sh" "$VERSION"
+            update_docs "$_HOTFIX_TMPDIR/update-doc-versions.sh"
         fi
 
         if ! git diff --quiet || ! git diff --cached --quiet; then
-            git add pyproject.toml
-            [[ -f docs/conf.py ]] && git add docs/conf.py
+            stage_version_files
             git commit -s -S -m "Set version to $VERSION for hotfix release"
         fi
     fi
@@ -260,8 +280,6 @@ else
     run git checkout -b "$RELEASE_BRANCH"
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
 if ! $DRY_RUN; then
     CURRENT_VER="$(get_version)"
     if [[ "$CURRENT_VER" != "$VERSION" ]]; then
@@ -271,11 +289,10 @@ if ! $DRY_RUN; then
         log "Version already set to $VERSION on $RELEASE_BRANCH"
     fi
 
-    "$SCRIPT_DIR/update-doc-versions.sh" "$VERSION"
+    update_docs "$SCRIPT_DIR/update-doc-versions.sh"
 
     if ! git diff --quiet || ! git diff --cached --quiet; then
-        git add pyproject.toml
-        [[ -f docs/conf.py ]] && git add docs/conf.py
+        stage_version_files
         git commit -s -S -m "Set version to $VERSION for release"
     fi
 fi

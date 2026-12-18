@@ -5,7 +5,8 @@
 // neighbor-map builders walk the row grid's active voxels:
 //   path 0  leaf scan
 //   path 1  VoxelBlockManager (warm cache)
-// Kernels of up to 32 taps default to path 1, larger kernels to path 0.
+// Both builders default to path 1; larger kernels (more than kMaxTaps, 32, taps) launch it with
+// one CUDA block per SM.
 //
 
 #ifdef __NVCC__

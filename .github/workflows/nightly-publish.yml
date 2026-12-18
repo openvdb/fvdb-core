@@ -107,13 +107,13 @@ jobs:
             --python "${NEEDS_VERSIONS_OUTPUTS_PUBLISH_PYTHON_VERSIONS}" \
             --torch "${NEEDS_VERSIONS_OUTPUTS_TORCH_FULL_VERSION}" \
             --cuda "${MATRIX_CUDA_VERSION}" \
-            --cuda-arch-list "${NEEDS_VERSIONS_OUTPUTS_CUDA_ARCH_PUBLISH}" \
+            --cuda-arch-list "${NEEDS_VERSIONS_OUTPUTS_CUDA_ARCH_NIGHTLY}" \
             --version-mode nightly
         env:
           NEEDS_VERSIONS_OUTPUTS_PUBLISH_PYTHON_VERSIONS: ${{ needs.versions.outputs.publish-python-versions }}
           MATRIX_CUDA_VERSION: ${{ matrix.cuda-version }}
           NEEDS_VERSIONS_OUTPUTS_TORCH_FULL_VERSION: ${{ needs.versions.outputs.torch-full-version }}
-          NEEDS_VERSIONS_OUTPUTS_CUDA_ARCH_PUBLISH: ${{ needs.versions.outputs.cuda-arch-publish }}
+          NEEDS_VERSIONS_OUTPUTS_CUDA_ARCH_NIGHTLY: ${{ needs.versions.outputs.cuda-arch-nightly }}
 
       - name: Show built wheels
         if: ${{ !cancelled() }}

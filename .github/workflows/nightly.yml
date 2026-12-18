@@ -106,9 +106,9 @@ jobs:
       - name: Build fvdb
         run: |
           micromamba activate fvdb_build
-          TORCH_CUDA_ARCH_LIST="${NEEDS_VERSIONS_OUTPUTS_CUDA_ARCH_PUBLISH}" ./build.sh wheel verbose gtests benchmarks
+          TORCH_CUDA_ARCH_LIST="${NEEDS_VERSIONS_OUTPUTS_CUDA_ARCH_NIGHTLY}" ./build.sh wheel verbose gtests benchmarks
         env:
-          NEEDS_VERSIONS_OUTPUTS_CUDA_ARCH_PUBLISH: ${{ needs.versions.outputs.cuda-arch-publish }}
+          NEEDS_VERSIONS_OUTPUTS_CUDA_ARCH_NIGHTLY: ${{ needs.versions.outputs.cuda-arch-nightly }}
 
       - name: Upload wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

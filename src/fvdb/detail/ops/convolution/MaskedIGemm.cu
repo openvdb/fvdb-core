@@ -62,18 +62,29 @@ namespace {
 // heuristics in charge.
 constinit MaskedIGemmTestOverrides gTestOverrides;
 
-// How the probe-loop builders walk their row grid's active voxels (RTX PRO 6000, full topology
-// build, 66k-2.1M voxels). The neighbor map of kernels of up to 32 taps (buildNeighborMap) takes
-// the VoxelBlockManager: 1.0-1.6x faster than the leaf scan submanifold, even to 1.15x strided.
-// It also matches the leaf-staged builder that used to serve large submanifold grids, which this
-// replaced. Large kernels' batched probes (probeBatchScan) keep the leaf scan: the VBM wins
-// 1.2-1.7x at 10% leaf occupancy but loses 4-16% at 16-50% (k5, k7), not yet profiled.
+// How the probe-loop builders walk their row grid's active voxels: through the VoxelBlockManager
+// (RTX PRO 6000, full topology build, 66k-2.1M voxels: 1.0-1.6x faster than the leaf scan for the
+// neighbor map of kernels of at most kMaxTaps taps, buildNeighborMap, and on par with the
+// leaf-staged builder it replaced).
 dispatch::ActiveVoxelIteration
-probeIteration(bool largeKernel) {
+probeIteration() {
     using It = dispatch::ActiveVoxelIteration;
     if (gTestOverrides.vbmIteration)
         return *gTestOverrides.vbmIteration ? It::Vbm : It::LeafScan;
-    return largeKernel ? It::LeafScan : It::Vbm;
+    return It::Vbm;
+}
+
+// Launch shape of the large-kernel probe loop (probeBatchScan): one CUDA block per SM. Each row
+// walks the probe grid's tree for every one of its K > kMaxTaps taps, and with every VBM block of
+// the row grid in flight at once those walks evict each other from L1 (k7, 1M voxels at 48% leaf
+// occupancy: L1 hit rate 70% against the leaf scan's 95%, 35 stall cycles per instruction on
+// global loads, and 1.6x slower). One block per SM keeps the hit rate up and makes the VBM faster
+// than the leaf scan at every occupancy measured. The neighbor map of kernels of at most kMaxTaps
+// taps keeps the full launch: with 27 probes per row the cap measured 4-20% slower.
+::fvdb::VbmLaunchOptions
+largeKernelProbeLaunch(GridBatchData const &rowGrid) {
+    int const sms = at::cuda::getDeviceProperties(rowGrid.device().index())->multiProcessorCount;
+    return {uint32_t(std::max(sms, 1))};
 }
 
 // torch.use_deterministic_algorithms(True). Split kernels normally add float partials into one
@@ -1143,19 +1154,19 @@ buildNeighborMap(GridBatchData const &featureGrid,
             int64_t const base = acc.voxelOffset(batchIdx);
             int32_t *row       = nbr + voxelIdx * K;
             uint32_t mask      = 0;
-            for (int k = 0; k < K; ++k) {
-                nanovdb::Coord const probe = geometry.fineFromCoarse(ijk, geometry.tapCoord(k));
+            geometry.forEachTap([&](int64_t k, nanovdb::Coord const &tap) {
+                nanovdb::Coord const probe = geometry.fineFromCoarse(ijk, tap);
                 int32_t idx                = -1;
                 if (treeAcc.isActive(probe)) {
                     idx = int32_t(base + treeAcc.getValue(probe) - 1);
                     mask |= 1u << k;
                 }
                 row[k] = idx;
-            }
+            });
             code[voxelIdx]  = int32_t(grayRank(mask));
             masks[voxelIdx] = int32_t(mask);
         },
-        probeIteration(false));
+        probeIteration());
 }
 
 // Reverse map: rev[i, k] = o where nbr[o, k] = i. The tap fixes the output coordinate,
@@ -1206,7 +1217,8 @@ constexpr int kPairBlock = 256;
 // rowMasks[(row * W + w) * maskStride]: a dense map's [N] masks (W = 1, maskStride 1) or a
 // compact map's rowWords [N, W, 2] (maskStride 2). A row's tap-k neighbor is nbr[row * K + k] in
 // a dense map; a compact map lists the row's present neighbors in tap order from offsets[row].
-// Dynamic shared memory holds the per-warp tap counts, kPairBlock / 32 * K int32.
+// Dynamic shared memory holds the per-warp tap counts, kPairBlock / 32 * K int32; the fill kernel
+// turns them into each warp's first slot per tap.
 
 // Dynamic shared memory of the pair kernels for a kernel of K taps.
 constexpr int64_t
@@ -1266,11 +1278,23 @@ pairFillKernel(int32_t const *__restrict__ rowMasks,
                int W,
                int32_t *__restrict__ pairIn,
                int32_t *__restrict__ pairOut) {
-    extern __shared__ int32_t warpCounts[]; // [kPairBlock / 32][K]
+    extern __shared__ int32_t warpBase[]; // [kPairBlock / 32][K]
     int const row  = blockIdx.x * kPairBlock + threadIdx.x;
     int const warp = threadIdx.x >> 5;
     int const lane = threadIdx.x & 31;
-    countWarpTaps(rowMasks, maskStride, row, N, K, W, warpCounts);
+    countWarpTaps(rowMasks, maskStride, row, N, K, W, warpBase);
+    __syncthreads();
+    // Counts -> each warp's first slot per tap: the block's offset plus the earlier warps' counts.
+    // A hit then needs one shared load for its base, not a global load plus a loop over the
+    // earlier warps (1.2-1.8x faster fill, 2026-12-01).
+    for (int k = threadIdx.x; k < K; k += kPairBlock) {
+        int32_t next = blockOffsets[int64_t(k) * gridDim.x + blockIdx.x];
+        for (int v = 0; v < kPairBlock / 32; ++v) {
+            int32_t const count = warpBase[v * K + k];
+            warpBase[v * K + k] = next;
+            next += count;
+        }
+    }
     __syncthreads();
     [[maybe_unused]] int32_t src = Compact && row < N ? offsets[row] : 0; // next compact entry
     for (int w = 0; w < W; ++w) {
@@ -1281,11 +1305,8 @@ pairFillKernel(int32_t const *__restrict__ rowMasks,
             uint32_t const bits = __ballot_sync(0xffffffffu, (m >> b) & 1u);
             if (!((m >> b) & 1u))
                 continue;
-            int pos =
-                blockOffsets[int64_t(k) * gridDim.x + blockIdx.x] + __popc(bits & bitsBelow(lane));
-            for (int v = 0; v < warp; ++v)
-                pos += warpCounts[v * K + k];
-            pairOut[pos] = row;
+            int const pos = warpBase[warp * K + k] + __popc(bits & bitsBelow(lane));
+            pairOut[pos]  = row;
             if constexpr (Compact)
                 pairIn[pos] = nbr[src++];
             else
@@ -1838,23 +1859,23 @@ probeBatchScan(GridBatchData const &rowGrid,
             auto treeAcc       = acc.grid(batchIdx)->getAccessor();
             int64_t const base = acc.voxelOffset(batchIdx);
             int32_t *row       = scratch + (voxelIdx - r0) * K;
-            for (int k = 0; k < K; ++k) {
-                // Computed here: nvcc rejects a lambda's first capture
-                // inside if constexpr.
-                nanovdb::Coord const tap = geometry.tapCoord(k);
+            // geometry's first use stays outside if constexpr: nvcc rejects a lambda's first
+            // capture inside one.
+            geometry.forEachTap([&](int64_t k, nanovdb::Coord const &tap) {
                 nanovdb::Coord probe;
                 if constexpr (Reverse) {
                     if (!geometry.coarseFromFine(ijk, tap, probe)) {
                         row[k] = -1;
-                        continue;
+                        return;
                     }
                 } else {
                     probe = geometry.fineFromCoarse(ijk, tap);
                 }
                 row[k] = treeAcc.isActive(probe) ? int32_t(base + treeAcc.getValue(probe) - 1) : -1;
-            }
+            });
         },
-        probeIteration(true));
+        probeIteration(),
+        largeKernelProbeLaunch(rowGrid));
 }
 
 // Tap masks (rowWords[row, w].mask) and degrees of a probed batch, one warp per row: lane b reads
@@ -2020,8 +2041,10 @@ buildCompactMap(GridBatchData const &rowGrid,
     auto rowWords = torch::empty({rows, W, 2}, i32);
     auto degrees  = torch::empty({rows}, i32);
     std::vector<torch::Tensor> parts;
-    int64_t const batchRows =
+    int64_t const defaultBatchRows =
         std::max<int64_t>(1, kProbeBatchBytes / (K * int64_t(sizeof(int32_t))));
+    int64_t const batchRows = std::clamp<int64_t>(
+        gTestOverrides.probeBatchRows.value_or(defaultBatchRows), 1, defaultBatchRows);
     auto scratch = torch::empty({std::min(batchRows, rows), K}, i32);
     for (int64_t r0 = 0; r0 < rows; r0 += batchRows) {
         int64_t const r1 = std::min(rows, r0 + batchRows), n = r1 - r0;
@@ -2052,8 +2075,11 @@ buildCompactMap(GridBatchData const &rowGrid,
         }
         parts.push_back(std::move(part));
     }
-    scratch  = torch::Tensor();
-    auto nbr = parts.empty() ? torch::empty({0}, i32) : torch::cat(parts);
+    scratch = torch::Tensor();
+    // One batch is already the whole list; torch::cat would copy it anyway.
+    auto nbr = parts.empty()       ? torch::empty({0}, i32)
+               : parts.size() == 1 ? std::move(parts.front())
+                                   : torch::cat(parts);
     parts    = {};
 
     auto offsets = torch::zeros({rows + 1}, i32);
@@ -2125,6 +2151,8 @@ setMaskedIGemmTestOverrides(MaskedIGemmTestOverrides const &overrides) {
     TORCH_CHECK(!overrides.splits || *overrides.splits >= 1, "splits must be at least 1");
     TORCH_CHECK(!overrides.weightRowSplits || *overrides.weightRowSplits >= 1,
                 "weight_row_splits must be at least 1");
+    TORCH_CHECK(!overrides.probeBatchRows || *overrides.probeBatchRows >= 1,
+                "probe_batch_rows must be at least 1");
     gTestOverrides = overrides;
 }
 

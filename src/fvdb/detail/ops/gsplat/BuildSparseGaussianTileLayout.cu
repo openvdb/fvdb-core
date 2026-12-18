@@ -14,7 +14,9 @@
 #include <ATen/Dispatch_v2.h>
 #include <c10/cuda/CUDAGuard.h>
 
-#include <cub/cub.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_run_length_encode.cuh>
+#include <cub/device/device_scan.cuh>
 #include <cuda/std/atomic>
 #include <thrust/sort.h>
 

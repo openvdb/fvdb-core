@@ -638,12 +638,13 @@ BM_Conv_ChannelScale_CPU(benchmark::State &state) {
 #define CONV_CHANNELS \
     ->Args({4})->Args({16})->Args({32})->Args({64})->Args({128})->Args({256})->UseRealTime()
 
-// Topology build (larger CUDA sizes expose contention on the per-tap counters)
+// Topology build (larger CUDA sizes stress the build: per-tap atomics on the leaf-scan path, the
+// per-warp count table on the VBM path)
 BENCHMARK(BM_Conv_TopologyBuild_CUDA)       CONV_GRID_SIZES->Args({64})->Args({128});
 BENCHMARK(BM_Conv_TopologyBuild_CPU)        CONV_GRID_SIZES;
 BENCHMARK(BM_Conv_TopologyBuildPath_CUDA)
     ->ArgNames({"shape", "k", "s", "path"})
-    ->ArgsProduct({{0, 1, 2, 3}, {3, 5}, {1}, {0, 1, 2}})
+    ->ArgsProduct({{0, 1, 2, 3}, {3, 5, 7}, {1}, {0, 1, 2}})
     ->ArgsProduct({{0, 1, 2, 3}, {3}, {2}, {0, 1, 2}})
     ->UseRealTime();
 

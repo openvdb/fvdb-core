@@ -8,7 +8,7 @@
 #
 # Two call shapes, matching the two ways the repo provisions runners:
 #   * pass `ec2-instance-id` straight from the start job's output (tests.yml,
-#     cu130.yml, cu132.yml, nightly-publish.yml);
+#     cu132.yml, cu134.yml, nightly-publish.yml);
 #   * leave it empty and the instance is looked up by its `RunnerLabel` tag
 #     (publish.yml, whose start job fans out over a matrix, so there is no
 #     single job output to read).

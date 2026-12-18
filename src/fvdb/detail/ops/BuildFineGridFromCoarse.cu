@@ -28,7 +28,7 @@
 #include <c10/cuda/CUDAMathCompat.h>
 #include <torch/types.h>
 
-#include <cub/cub.cuh>
+#include <cub/device/device_segmented_reduce.cuh>
 
 namespace fvdb::detail::ops {
 
@@ -302,7 +302,8 @@ dispatchFineIJKForCoarseGrid<torch::kPrivateUse1>(const GridBatchData &batchHdl,
             cudaStream_t stream = c10::cuda::getCurrentCUDAStream(deviceId).stream();
 
             size_t deviceOffset, deviceNumSegments;
-            std::tie(deviceOffset, deviceNumSegments) = deviceChunk(batchHdl.batchSize(), deviceId);
+            std::tie(deviceOffset, deviceNumSegments) =
+                partition::range(batchHdl.batchSize(), deviceId);
 
             auto maskCounts   = outVoxelCounts.data_ptr<int64_t>() + deviceOffset + 1;
             auto beginOffsets = batchHdl.voxelOffsets().const_data_ptr<int64_t>() + deviceOffset;

@@ -121,6 +121,8 @@ from ._io import (
 from ._meshing import (
     compute_esdf_incremental_single,
     compute_esdf_single,
+    dual_contour_batch,
+    dual_contour_single,
     integrate_occupancy_from_points_frames_single,
     integrate_occupancy_from_points_single,
     integrate_tsdf_batch,
@@ -315,6 +317,8 @@ __all__ = [
     "integrate_occupancy_from_points_single",
     "marching_cubes_batch",
     "marching_cubes_single",
+    "dual_contour_batch",
+    "dual_contour_single",
     "integrate_tsdf_batch",
     "integrate_tsdf_frames_single",
     "integrate_tsdf_frames_with_features_single",

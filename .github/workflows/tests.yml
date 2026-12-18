@@ -206,7 +206,7 @@ jobs:
     name: fVDB GPU Tests (Conda)
     runs-on: ${{ needs.start-tests-gpu-runner.outputs.label }} # run the job on the newly created runner
     container:
-      image: nvidia/cuda:${{ needs.versions.outputs.cuda-130-patch }}-base-${{ needs.versions.outputs.docker-os-rocky }}
+      image: nvidia/cuda:${{ needs.versions.outputs.cuda-134-patch }}-base-${{ needs.versions.outputs.docker-os-rocky }}
       env:
         PYTHONPATH: ""
         CPM_SOURCE_CACHE: "/__w/cpm_cache"

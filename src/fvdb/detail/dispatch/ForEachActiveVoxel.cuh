@@ -13,7 +13,9 @@
 //             slots. Every device.
 //   Vbm       On CUDA, one thread per active voxel through the batch's cached
 //             VoxelBlockManagers (see detail/VbmCache.h), independent of leaf
-//             occupancy. Other devices fall back to LeafScan.
+//             occupancy; with VbmLaunchOptions capping the launch, fewer threads
+//             each grid-stride over several voxels. Other devices fall back to
+//             LeafScan.
 // LeafScan is the default; callers opt into Vbm per call site after measuring
 // it. Before opting in, check the callback for contended global atomics: the
 // VBM packs every lane of a warp with an active voxel, so an atomic on a few
@@ -82,17 +84,19 @@ forEachActiveVoxelVbmKernel(BatchVbm vbm, BatchVbmLayout layout, Tag tg, Func fu
 /// @param iteration  LeafScan (default) or Vbm. Vbm applies on CUDA only and builds the batch's
 ///                   VoxelBlockManagers on first use. Both call func once per active voxel with
 ///                   the same arguments; neither promises an order across threads.
+/// @param vbmLaunch  Launch shape of the Vbm path (see VbmLaunchOptions); ignored otherwise.
 template <typename Tag, typename Func>
     requires ::dispatch::with_type<Tag, torch::DeviceType>
 void
 forEachActiveVoxel(Tag tg,
                    GridBatchData const &grid,
                    Func func,
-                   ActiveVoxelIteration iteration = ActiveVoxelIteration::LeafScan) {
+                   ActiveVoxelIteration iteration     = ActiveVoxelIteration::LeafScan,
+                   ::fvdb::VbmLaunchOptions vbmLaunch = {}) {
     if constexpr (::dispatch::tag_get<torch::DeviceType>(Tag{}) == torch::kCUDA) {
         if (iteration == ActiveVoxelIteration::Vbm) {
             ::fvdb::launchBatchVbmKernel(
-                grid, &_private::forEachActiveVoxelVbmKernel<Tag, Func>, tg, func);
+                grid, vbmLaunch, &_private::forEachActiveVoxelVbmKernel<Tag, Func>, tg, func);
             return;
         }
     }
