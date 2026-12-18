@@ -6,12 +6,14 @@
 //
 // Composition pattern:
 //
-//    esdfGrid = dilateGrid(tsdfGrid, ceil(R / vs) + 1)         // topology
+//    esdfGrid = dilateGrid(tsdfGrid, K = ceil(R / vs) + 1)     // topology
 //    esdf    = torch.full(|esdfGrid|, +R + sentinel)           // sidecar
 //    esdfSeed(tsdfGrid, tsdf, weights, truncDist, esdfGrid, esdf)
-//    for sweep in range(N):                                    // 26-N stencil
+//    for sweep in range(2 * K + 4):                            // 26-N stencil
 //        esdfSweep(esdfGrid, esdf_in, esdf_out, voxelSize)
 //        swap(esdf_in, esdf_out)
+//        if nothing changed: break
+//    esdf.clamp_(-R, +R)
 //    if prune_unreached: esdfGrid, esdf = pruneGrid(...)
 //
 // Algorithm notes:
@@ -24,10 +26,11 @@
 // dense-back-conversion pass that defeats the point.
 //
 // Sweep count. With 26-connectivity a wavefront propagates by at least
-// one axis-aligned step per sweep, so `N = ceil(R / vs) + 2` sweeps are
-// sufficient even accounting for non-convex seed topology (e.g.
-// wavefronts meeting behind an obstacle). Additional sweeps past
-// convergence are free (monotone min is idempotent at fixed point).
+// one axis-aligned step per sweep, so about K sweeps reach the edge of
+// the support band. The loop exits as soon as a sweep changes nothing
+// (monotone min is idempotent at its fixed point) and is capped at
+// `2 * K + 4`, which covers non-convex seed topology such as wavefronts
+// meeting behind an obstacle.
 //
 // Double-buffering. We ping-pong between two contiguous fp32 sidecar
 // tensors rather than trying to do in-place updates with atomicMin. A
@@ -903,7 +906,7 @@ computeESDFIncremental(const GridBatchData &gridBatch,
     // (1) The clamped output from a previous `compute_esdf` call loses
     //     the distinction between "reached at exactly max_distance" and
     //     "unreached (sentinel)" voxels -- both appear as
-    //     `±max_distance` in the prev tensor. Without this reset, the
+    //     `+/-max_distance` in the prev tensor. Without this reset, the
     //     injected `+max_distance` values would be treated as "reached
     //     witnesses" by this frame's wavefront. Converting them back
     //     to sentinel lets the current-frame sweep correctly
@@ -962,7 +965,7 @@ computeESDFIncremental(const GridBatchData &gridBatch,
         // Current-frame seed writes unconditionally (at the voxels it
         // visits), which is correct: seeds are by definition exact
         // signed distances. The dirty-mask gate (when provided) limits
-        // which voxels are visited at all — non-dirty voxels inherit
+        // which voxels are visited at all -- non-dirty voxels inherit
         // whatever they had in `prevEsdf` (via the inject+restore
         // above). Monotone-min correctness is preserved under the
         // existing "distances can decrease but not grow" assumption.

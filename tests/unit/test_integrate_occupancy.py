@@ -27,6 +27,8 @@ import torch
 
 import fvdb
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
 
 def _make_sphere_shell_points(
     radius: float,
@@ -48,7 +50,7 @@ def _make_sphere_shell_points(
 
 
 def _seed_empty_grid(voxel_size: float, device: str = "cuda"):
-    """1-voxel metadata-only seed — the integrator grows it via the
+    """1-voxel metadata-only seed -- the integrator grows it via the
     shell allocator as rays come in."""
     g = fvdb.Grid.from_dense(
         dense_dims=[1, 1, 1],
@@ -292,6 +294,22 @@ def test_mismatched_log_odds_size_raises(device):
             points=points,
             sensor_origin=origin,
             log_odds=bad_log_odds,
+        )
+
+
+@pytest.mark.parametrize("device", ["cuda"])
+def test_two_dimensional_log_odds_raises(device):
+    """A ``[N, 1]`` log-odds sidecar is rejected up front, not inside inject."""
+    vs = 0.05
+    g, log_odds = _seed_empty_grid(vs, device=device)
+    points = _make_sphere_shell_points(1.0, 100, device=device)
+    origin = torch.zeros(3, device=device, dtype=torch.float32)
+    with pytest.raises(ValueError, match="1-D"):
+        g.integrate_occupancy_from_points(
+            truncation_distance=0.1,
+            points=points,
+            sensor_origin=origin,
+            log_odds=log_odds.unsqueeze(-1),
         )
 
 

@@ -69,14 +69,14 @@ mcf_pack_key(int32_t batchIdx, int64_t vid0, int64_t vid1) {
 }
 
 // -------------------------------------------------------------------------
-// mcfClassifyKernel — same per-thread state as the legacy classify kernel.
+// mcfClassifyKernel -- same per-thread state as the legacy classify kernel.
 //
 // Templated on the SDF input scalar type (float or at::Half) so that
 // fp16 callers don't need a 2x-size transient fp32 upcast of the input
 // buffer: the kernel loads fp16 directly and casts to float on the fly
 // via c10::Half's `operator float()` (lowers to a single F2F.F32.F16
 // instruction per load on sm_89+). Internal arithmetic is all fp32 to
-// keep numerics identical across dtypes — the kernel's per-thread state
+// keep numerics identical across dtypes -- the kernel's per-thread state
 // and compile-time-indexed vertex positions need the dynamic range.
 // -------------------------------------------------------------------------
 
@@ -152,12 +152,12 @@ mcfClassifyKernel(fvdb::GridBatchData::Accessor batchAcc,
 }
 
 // -------------------------------------------------------------------------
-// mcfEmitCompactKernel — same iteration order as the legacy emit but writes packed int64
+// mcfEmitCompactKernel -- same iteration order as the legacy emit but writes packed int64
 // keys to `flatKeys[nTri*3]` instead of (batchIdx, vid0, vid1) triples.
 //
 // Templated on SDF input scalar type (float or at::Half) for the same
 // zero-copy fp16 reason as `mcfClassifyKernel`. Triangle positions are
-// still computed and stored in fp32 — world coordinates can exceed
+// still computed and stored in fp32 -- world coordinates can exceed
 // fp16's dynamic range in large reality-capture scenes, so keeping the
 // output at fp32 matches user expectations. The resulting `retVertices`
 // JaggedTensor is downcast to the original input dtype at the end of
@@ -393,7 +393,7 @@ mcfEmitCompactKernel(fvdb::GridBatchData::Accessor batchAcc,
 
 // -------------------------------------------------------------------------
 // Public entry: marchingCubesFastImpl (templated on SDF input scalar type,
-// either float or at::Half — see kernel-level docstrings for rationale).
+// either float or at::Half -- see kernel-level docstrings for rationale).
 // -------------------------------------------------------------------------
 
 template <typename InputT>
@@ -564,7 +564,7 @@ marchingCubesFast(const GridBatchData &batchHdl, const JaggedTensor &field, doub
     //       output across input dtypes.
     // But we do NOT upcast the input buffer. The kernels are templated
     // on the SDF input scalar type (float or at::Half) and cast on the
-    // fly per load via c10::Half's `operator float()` — a single
+    // fly per load via c10::Half's `operator float()` -- a single
     // F2F.F32.F16 per read on sm_89+. For a fp16 input that means:
     //   - zero extra buffer allocation (no N_voxels * 4B transient);
     //   - half the input DRAM bandwidth of the fp32 path;

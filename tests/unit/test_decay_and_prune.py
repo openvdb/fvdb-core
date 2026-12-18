@@ -1,7 +1,7 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
 """
-Unit tests for :meth:`fvdb.Grid.decay_and_prune` — the dynamic-scene
+Unit tests for :meth:`fvdb.Grid.decay_and_prune` -- the dynamic-scene
 decay primitive.
 
 Each per-voxel sidecar is a separate torch tensor, so selective decay
@@ -26,6 +26,8 @@ import pytest
 import torch
 
 import fvdb
+
+_CUDA = pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))
 
 
 def _make_grid_with_sidecars(device: str = "cuda"):
@@ -52,7 +54,7 @@ def _make_grid_with_sidecars(device: str = "cuda"):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_decay_only_is_tensor_multiply(device):
     """With ``prune_threshold=0`` the helper is a pure multiplicative
     scaling of the sidecar; the grid is returned unchanged."""
@@ -73,7 +75,7 @@ def test_decay_only_is_tensor_multiply(device):
     assert torch.equal(extras[1], features)
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_decay_factor_1_is_noop(device):
     """decay_factor=1.0, prune_threshold=0 is a pure no-op: grid and
     sidecars are returned as-is (up to tensor identity/allclose)."""
@@ -94,7 +96,7 @@ def test_decay_factor_1_is_noop(device):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_prune_drops_below_threshold(device):
     """With decay=0.5 on weights [1..27] and threshold=5:
     decayed weights = [0.5, 1.0, ..., 13.5].
@@ -118,9 +120,9 @@ def test_prune_drops_below_threshold(device):
     assert (w2 > 5.0).all()
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_extra_sidecars_stay_in_sync(device):
-    """The pruned grid and all extra_sidecars must share the same mask —
+    """The pruned grid and all extra_sidecars must share the same mask  --
     voxel i in the output corresponds to the same voxel across all
     output tensors."""
     g, tsdf, weights, features = _make_grid_with_sidecars(device=device)
@@ -141,7 +143,7 @@ def test_extra_sidecars_stay_in_sync(device):
     assert torch.equal(extras[1], expected_features)
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_threshold_above_max_prunes_everything(device):
     """Threshold higher than any decayed magnitude prunes every voxel
     and produces a zero-voxel grid."""
@@ -160,7 +162,7 @@ def test_threshold_above_max_prunes_everything(device):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_multichannel_sidecar_uses_l2_magnitude(device):
     """For a ``[num_voxels, C]`` sidecar, the prune predicate is the
     per-voxel L2 norm."""
@@ -187,7 +189,7 @@ def test_multichannel_sidecar_uses_l2_magnitude(device):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_repeated_decay_composes(device):
     """5 successive decays at factor=0.9 should match one decay at
     0.9**5 = 0.59049 applied to the same starting weights, provided
@@ -219,7 +221,7 @@ def test_repeated_decay_composes(device):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_per_field_decay_is_independent(device):
     """Selective decay: decay weights while leaving features untouched,
     using nothing but :meth:`decay_and_prune` on the one sidecar."""
@@ -242,7 +244,7 @@ def test_per_field_decay_is_independent(device):
     assert torch.equal(features2, features_orig)
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_compound_prune_predicate_via_user_mask(device):
     """The user can also skip ``decay_and_prune`` and compose a
     compound prune predicate directly through :meth:`pruned_grid`
@@ -257,7 +259,7 @@ def test_compound_prune_predicate_via_user_mask(device):
     assert g2.num_voxels == int(keep.sum().item())
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_multi_dim_sidecar_prunes_per_voxel(device):
     """A ``[N, C, D]`` sidecar's magnitude is the norm over all of a voxel's
     elements, so the keep mask stays per voxel."""
@@ -268,7 +270,7 @@ def test_multi_dim_sidecar_prunes_per_voxel(device):
     assert tuple(s2.shape) == (13, 2, 3)
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_rejects_sidecars_without_a_magnitude(device):
     """A zero-channel sidecar has no magnitude to prune on, and a sidecar
     that is not voxel-aligned cannot be pruned with the grid."""

@@ -31,7 +31,7 @@ marchingCubes(const GridBatchData &batchHdl, const JaggedTensor &field, double l
 ///
 /// Used as the fallback when `marchingCubes` cannot route to the fast
 /// variant (non-float32/float16 inputs, or CPU device). New code
-/// should call `marchingCubes` instead — it picks the fast path when
+/// should call `marchingCubes` instead -- it picks the fast path when
 /// eligible and falls back here automatically otherwise.
 std::vector<JaggedTensor>
 marchingCubesLegacy(const GridBatchData &batchHdl, const JaggedTensor &field, double level);

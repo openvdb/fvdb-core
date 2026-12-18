@@ -22,9 +22,9 @@ The tests below pin the invariants called out in the class design:
 
 Depth- and LiDAR-integrator parity tests live in ``test_basic_ops.py``
 under ``test_integrate_tsdf_frames_matches_sequential`` and
-``test_integrate_tsdf_from_points_frames_matches_sequential`` (Streams
-B and C respectively -- those exercise ``PersistentTSDFState`` end-
-to-end rather than in isolation).
+``test_integrate_tsdf_from_points_frames_matches_sequential``, which
+exercise the frame loops end-to-end rather than
+``PersistentTSDFState`` in isolation.
 """
 
 import pytest
@@ -32,6 +32,8 @@ import torch
 
 import fvdb
 from fvdb._fvdb_cpp import PersistentTSDFState
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 def _make_cpp_ijks(ijks: torch.Tensor):
@@ -136,8 +138,7 @@ def test_grow_overlap_only_preserves_values(device):
     Historical note: this test used to require `data_ptr() ==` to
     pin the fast-path reuse-of-tensors. That fast path was disabled
     in `PersistentTSDFState::growFromGrid` after it produced semantic
-    divergence vs the sequential TSDF path (see session
-    `2026-04-23_stream_b_depth.md`). The VALUES survive in either
+    divergence vs the sequential TSDF path. The VALUES survive in either
     case, which is the actual load-bearing invariant -- the data_ptr
     identity was a proxy for "no extra work", not the contract we
     were trying to guarantee.

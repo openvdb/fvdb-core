@@ -31,10 +31,10 @@ namespace ops {
 ///     against the current magnitude. Observed voxels
 ///     (`weights > weight_threshold`) keep the sign of their own TSDF
 ///     value; only unobserved voxels take the sign of the neighbour that
-///     wins the min. N = `ceil(max_distance / voxel_size) + 2`
-///     is sufficient for 26-connectivity convergence; more-than-needed
-///     sweeps are cheap (each voxel's min is monotone, so extra sweeps
-///     are no-ops).
+///     wins the min. Sweeps run until no voxel changes (checked after
+///     each sweep), capped at `2 * K + 4` with
+///     `K = ceil(max_distance / voxel_size) + 1`; cold builds usually
+///     converge in about K sweeps and an unchanged warm start in one.
 ///   - `pruneGrid` (once, optional) to drop voxels the wavefront never
 ///     reached (still at sentinel value). Off by default so the returned
 ///     grid matches the dilated support and the caller decides whether
@@ -43,10 +43,14 @@ namespace ops {
 /// Seeding: voxels with `weights[v] > weight_threshold` AND
 /// `|tsdf[v]| < 1 - eps` (i.e., the TSDF is not saturated at the
 /// truncation boundary) are used as wavefront sources with initial
-/// distance `tsdf[v] * truncation_distance` (world units). Saturated
-/// voxels (|tsdf|==1 after clamping) carry no useful distance
-/// information and are filled by the wavefront; unobserved voxels
-/// (|weights|==0) likewise.
+/// distance `tsdf[v] * truncation_distance` (world units). Observed
+/// saturated voxels (|tsdf| == 1 after clamping) carry no distance, but
+/// their sign is known: they record it in a per-voxel observed sign
+/// that the sweeps keep, and start from a sentinel of that sign, so an
+/// observed interior voxel the wavefront never reaches ends at
+/// `-max_distance` rather than `+max_distance`. Unobserved voxels
+/// (`weights <= weight_threshold`) are filled by the wavefront and take
+/// their sign from it.
 ///
 /// Ablation knob: `use_vbm == false` replaces the VBM per-active-voxel
 /// iteration with a per-leaf-slot iteration so the two cost models can
@@ -71,8 +75,9 @@ namespace ops {
 ///
 /// @return `(esdf_grid, esdf_values)` where `esdf_values` is
 ///         `[esdf_grid.totalVoxels]` fp32 world-unit signed distances,
-///         with `|esdf[i]| <= max_distance + voxel_size` at wavefront
-///         terminations.
+///         clamped to `[-max_distance, +max_distance]`. Voxels the
+///         wavefront never reached are `+max_distance` (unknown, treated
+///         as free), or `-max_distance` if observed inside.
 std::tuple<c10::intrusive_ptr<GridBatchData>, torch::Tensor>
 computeESDF(const GridBatchData &gridBatch,
             const torch::Tensor &tsdf,

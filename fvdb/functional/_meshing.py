@@ -468,7 +468,7 @@ def integrate_tsdf_from_points_batch(
     Each point is treated as a ray from ``sensor_origins[b]`` to the point
     endpoint; active voxels along the ray within the truncation band (and
     optionally the free-space band) are updated via weighted average. No
-    range-image proxy is used — this is a native sparse ray-walk.
+    range-image proxy is used -- this is a native sparse ray-walk.
 
     Args:
         grid (GridBatch): The grid batch defining the TSDF topology.
@@ -786,14 +786,12 @@ def compute_esdf_single(
     ``prune_unreached=True``, in which case the unreached frontier is
     dropped).
 
-    This is the **second application** of the nanoVDB topology-op
-    vocabulary in this campaign (the first being depth/LiDAR TSDF). The
-    algorithm composes three primitives:
+    The algorithm composes three primitives:
 
-    * :meth:`Grid.dilated_grid` — allocates the ESDF support band.
-    * A custom VBM-stencil kernel (26-neighbour monotone min) — does
+    * :meth:`Grid.dilated_grid` -- allocates the ESDF support band.
+    * A custom VBM-stencil kernel (26-neighbour monotone min) -- does
       the wavefront propagation.
-    * :meth:`Grid.pruned_grid` — optional, drops unreached voxels.
+    * :meth:`Grid.pruned_grid` -- optional, drops unreached voxels.
 
     Scope: float32 CUDA + single grid only.
 
@@ -863,7 +861,7 @@ def compute_esdf_incremental_single(
     Same algorithm as :func:`compute_esdf_single` but takes a
     ``(prev_esdf_grid, prev_esdf)`` pair that was returned from a
     previous call (either this function or :func:`compute_esdf_single`).
-    The resulting grid is the merge of ``dilate(grid, K) ∪ prev_esdf_grid``,
+    The resulting grid is the merge of ``dilate(grid, K) union prev_esdf_grid``,
     so voxels that were in the previous support band but not in the
     current support band are preserved. Previous ESDF values are
     injected into the new sidecar before the wavefront sweep, giving

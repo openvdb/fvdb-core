@@ -23,12 +23,14 @@ namespace ops {
 /// pattern, but the per-voxel update is a Bayesian log-odds
 /// accumulation instead of the TSDF's running weighted-average.
 ///
-/// For each ray origin -> endpoint:
-///   - Voxels within `truncationMargin` of the endpoint ("hit band")
-///     get `log_odds += logOddsHit` per ray that passes through them.
-///   - Voxels on the sensor-ray side of the endpoint ("free band")
-///     and within `truncationMargin` of the ray get
-///     `log_odds += logOddsMiss`.
+/// For each ray origin -> endpoint, the HDDA walk visits the active
+/// voxels the ray passes through. Each visited voxel is classified by
+/// its range difference to the endpoint, `||P - O|| - ||V - O||`:
+///   - Within `truncationMargin` of the endpoint ("hit band"): the
+///     voxel gets `log_odds += logOddsHit`.
+///   - Closer to the sensor than that ("free band"): the voxel gets
+///     `log_odds += logOddsMiss`. There is no lateral distance test;
+///     every visited voxel on the sensor side counts.
 ///   - Voxels beyond the endpoint by more than `truncationMargin`
 ///     are "unknown" and left alone.
 ///   - After all rays are processed, `log_odds` is clamped to

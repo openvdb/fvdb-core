@@ -142,7 +142,7 @@ carryForwardBaseGridKernel(const fvdb::BatchGridAccessor baseGridAcc,
 // distance along the ray from voxel centre to endpoint and decides
 // whether to update it:
 //   - behind endpoint by > truncation: skip (unknown state).
-//   - within [−truncation, +truncation] of endpoint: write
+//   - within [-truncation, +truncation] of endpoint: write
 //     clamped tsdf_normalised, weight = 1.
 //   - in front of endpoint (free space) and `carveFreeSpace`:
 //     write tsdf = +1, weight = 1.
@@ -246,9 +246,9 @@ rayWalkIntegrateKernel(const fvdb::BatchGridAccessor unionGridAcc,
         // behind). This matches the VDBFusion / canonical-TSDF
         // convention.
         //
-        // Using the along-ray projection (toVox · dir) would bias
+        // Using the along-ray projection (toVox . dir) would bias
         // mesh extraction outward for voxels near but not on the ray
-        // — HDDA includes voxel centres that are off-ray by up to
+        // -- HDDA includes voxel centres that are off-ray by up to
         // sqrt(3)/2 * voxel_size, so the off-ray bias is ~1 voxel.
         // The Euclidean-range form has no such bias.
         //
@@ -283,7 +283,7 @@ rayWalkIntegrateKernel(const fvdb::BatchGridAccessor unionGridAcc,
         // `atomAdd` (from Atomics.cuh) is the fvdb wrapper that
         // handles both hardware-native (float / double / at::Half on
         // sm_70+) and CAS-loop-based atomic adds on all supported
-        // dtypes — including the half-precision path that plain
+        // dtypes -- including the half-precision path that plain
         // `atomicAdd(c10::Half*, ...)` doesn't resolve.
         constexpr MathT kSampleWeight = MathT(1);
         atomAdd(&tsdfAccumAcc[writeOffset], static_cast<AccumT>(tsdfClamped * kSampleWeight));
@@ -568,7 +568,7 @@ doIntegrateFromPoints(const double truncationMargin,
 
     // outFeatures is `{totalOutVoxels, 0}` in the no-features case,
     // which passes `GridBatchData::jaggedTensor`'s size check
-    // uniformly (matches the depth integrator's pattern — see
+    // uniformly (matches the depth integrator's pattern -- see
     // IntegrateTSDF.cu:866).
     return {unionGrid.jaggedTensor(outTsdf),
             unionGrid.jaggedTensor(outWeights),
@@ -667,7 +667,7 @@ integrateTSDFFromPoints(const c10::intrusive_ptr<GridBatchData> grid,
 
     // Empty JaggedTensor placeholders for the features / pointFeatures
     // slots. `doIntegrateFromPoints` decides `hasFeatures` from the
-    // `features.rsize(-1)` inner dimension — a `[0, 0]` JT reports
+    // `features.rsize(-1)` inner dimension -- a `[0, 0]` JT reports
     // `rsize(-1) == 0`, so this matches the no-features branch
     // cleanly. Convention matches the depth integrator in
     // IntegrateTSDF.cu:841 (`torch::empty({0, 0}, opts)`).

@@ -44,7 +44,7 @@ def dirty_mask_from_sidecars_single(
     pass the result as the optional ``dirty_mask`` argument to
     :meth:`Grid.compute_esdf_incremental` (or any other downstream
     op that gates on a dirty set). Built entirely on top of the
-    existing ``inject`` primitive — no new CUDA kernels.
+    existing ``inject`` primitive -- no new CUDA kernels.
 
     Semantics per output voxel ``v`` in ``new_grid``:
 

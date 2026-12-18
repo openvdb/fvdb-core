@@ -66,8 +66,8 @@ using GridT = nanovdb::ValueOnIndex;
 // P2: ray-walk log-odds kernel.
 //
 // Mirrors `rayWalkIntegrateKernel` from IntegrateTSDFFromPoints.cu
-// — same HDDA-walk, same endpoint / free-band / unknown classification
-// via the `sdfWorld` (range-to-surface) test — but writes log-odds
+// -- same HDDA-walk, same endpoint / free-band / unknown classification
+// via the `sdfWorld` (range-to-surface) test -- but writes log-odds
 // deltas instead of accumulating weighted signed-distance sums.
 //
 // Per-ray update rule:
@@ -118,7 +118,7 @@ rayWalkLogOddsKernel(const fvdb::BatchGridAccessor unionGridAcc,
     dirWorld = dirWorld / rangeWorld;
 
     // Walk from the sensor origin through the hit band. We always
-    // carve free space here — occupancy without free-space carving
+    // carve free space here -- occupancy without free-space carving
     // degenerates to a "hit-set" tracker, which isn't what the
     // log-odds formulation needs.
     const MathT tWalkStart = MathT(0);
@@ -167,7 +167,7 @@ rayWalkLogOddsKernel(const fvdb::BatchGridAccessor unionGridAcc,
             // Hit band: within +/- truncationMargin of the endpoint.
             logOddsDelta = static_cast<MathT>(logOddsHit);
         } else {
-            // Behind the endpoint — unknown state, skip.
+            // Behind the endpoint -- unknown state, skip.
             continue;
         }
 
@@ -304,6 +304,10 @@ checkCommonInputs(const c10::intrusive_ptr<GridBatchData> &grid,
     TORCH_CHECK_TYPE(points.is_floating_point(), "points must be a floating-point dtype");
     TORCH_CHECK_TYPE(sensorOrigins.is_floating_point(),
                      "sensorOrigins must be a floating-point dtype");
+    TORCH_CHECK_VALUE(logOdds.rdim() == 1,
+                      "logOdds must be 1-D [totalVoxels]; got ",
+                      logOdds.rdim(),
+                      " dimensions");
     TORCH_CHECK_VALUE(logOdds.numel() == grid->totalVoxels(),
                       "logOdds size (",
                       logOdds.numel(),

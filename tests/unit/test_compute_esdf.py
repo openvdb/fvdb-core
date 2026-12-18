@@ -5,10 +5,10 @@ Unit tests for :func:`fvdb.Grid.compute_esdf`.
 
 The tests below pin the invariants any future refactor needs to preserve:
 
-* Analytic accuracy on a fully-contained spherical TSDF — the ESDF
+* Analytic accuracy on a fully-contained spherical TSDF -- the ESDF
   wavefront recovers signed distance to within the 26-neighbour chamfer
   approximation envelope (~half a voxel max error).
-* VBM vs per-leaf-slot iteration parity — the ``use_vbm`` switch produces
+* VBM vs per-leaf-slot iteration parity -- the ``use_vbm`` switch produces
   bit-identical output.
 * Distance magnitudes are bounded by ``max_distance``.
 * Pruning drops exactly the unreached (saturated at cap) voxels.
@@ -25,6 +25,8 @@ import pytest
 import torch
 
 import fvdb
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 # ---------------------------------------------------------------------------
 #  Helpers
@@ -88,7 +90,7 @@ def test_output_shape_matches_dilated_topology(device):
     assert esdf.shape == (esdf_grid.num_voxels,)
     # ESDF grid is strictly larger than the input by the dilate margin
     # (input is 16^3 = 4096 voxels; dilate by ceil(0.2/0.05)+1 = 5 means
-    # +10 per axis in the worst case → up to 26^3 = 17576).
+    # +10 per axis in the worst case -> up to 26^3 = 17576).
     assert esdf_grid.num_voxels > g.num_voxels
 
 
@@ -166,8 +168,8 @@ def test_spherical_analytic_accuracy(device):
 
 @pytest.mark.parametrize("device", ["cuda"])
 def test_spherical_inside_outside_signs(device):
-    """Sign of ESDF should match sign of ``(|xyz| - radius)`` —
-    inside strictly negative, outside strictly positive — on every
+    """Sign of ESDF should match sign of ``(|xyz| - radius)``  --
+    inside strictly negative, outside strictly positive -- on every
     voxel the wavefront actually reached. Unreached voxels (more than
     ``max_distance`` from the seed band) clamp to ``+max_distance``
     as the documented "unknown-sign" default; this test excludes
@@ -430,7 +432,7 @@ def test_magnitude_bounded_by_max_distance(device):
 
 @pytest.mark.parametrize("device", ["cuda"])
 def test_vbm_and_per_leaf_outputs_are_identical(device):
-    """The ablation knob must NOT change the output — both iteration
+    """The ablation knob must NOT change the output -- both iteration
     patterns execute the same monotone-min body per voxel."""
     vs, trunc, max_dist = 0.025, 0.1, 0.2
     g, tsdf, weights = _sphere_tsdf(vs, 40, -20, 0.25, trunc, device)
@@ -449,7 +451,7 @@ def test_vbm_and_per_leaf_outputs_are_identical(device):
         max_distance=max_dist,
         use_vbm=False,
     )
-    # Bit-identical — both kernels read from the same input buffers,
+    # Bit-identical -- both kernels read from the same input buffers,
     # execute the same scalar body in the same order per voxel.
     assert torch.equal(esdf_vbm, esdf_pl), f"Max diff = {(esdf_vbm - esdf_pl).abs().max().item()}"
 
@@ -524,7 +526,7 @@ def test_empty_input_grid_returns_empty_esdf(device):
 
 @pytest.mark.parametrize("device", ["cuda"])
 def test_all_zero_weights_produces_no_seeds(device):
-    """Grid with zero weights everywhere → no seeds → every voxel
+    """Grid with zero weights everywhere -> no seeds -> every voxel
     saturates at ``+max_distance`` (the "unknown, assume free space"
     fallback). Must not crash."""
     vs, trunc, max_dist = 0.05, 0.1, 0.15
@@ -548,7 +550,7 @@ def test_saturated_tsdf_voxels_are_not_used_as_seeds(device):
     """Voxels with ``|tsdf| == 1`` (saturated at the truncation boundary)
     carry no precise distance info and should not be used as wavefront
     sources. We verify indirectly: a TSDF that is entirely saturated
-    (e.g., all voxels far from any surface) should produce no seeds →
+    (e.g., all voxels far from any surface) should produce no seeds ->
     all-``+max_distance`` output."""
     vs, trunc, max_dist = 0.05, 0.1, 0.15
     g = fvdb.Grid.from_dense(
@@ -776,7 +778,7 @@ def test_incremental_partial_observation_converges_to_full(device):
     # actually *reached* within max_distance, the incremental call's
     # values should agree to within the chamfer envelope (half a voxel).
     # For voxels beyond the reference's wavefront horizon (those clamped
-    # to ±max_distance in the one-shot), we allow either sign -- the
+    # to +/-max_distance in the one-shot), we allow either sign -- the
     # one-shot's +max_distance default ("assume free space") and the
     # incremental's sign-preserved value from the previous frame's
     # wavefront witness are both defensible per the "unknown sign =

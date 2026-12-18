@@ -5,7 +5,7 @@
 //
 // Standalone utility that computes a per-voxel "dirty" bool mask on
 // newGrid from two (grid, sidecar) pairs. Built entirely on top of
-// `ops::inject` — no new CUDA kernels, just one inject + one tensor
+// `ops::inject` -- no new CUDA kernels, just one inject + one tensor
 // comparison. The result is a torch tensor the caller can pass to
 // `compute_esdf_incremental` (its `dirty_mask` argument) or combine
 // with their own predicates.
@@ -68,7 +68,7 @@ dirtyMaskFromSidecars(const GridBatchData &newGrid,
 
     const c10::OptionalDeviceGuard deviceGuard(newSidecar.device());
 
-    // Fast-path: oldGrid is empty. Every voxel in newGrid is "new" →
+    // Fast-path: oldGrid is empty. Every voxel in newGrid is "new" ->
     // entirely dirty. Avoids calling inject with a zero-voxel source.
     if (oldGrid.totalVoxels() == 0) {
         return torch::ones({newGrid.totalVoxels()},
@@ -76,9 +76,9 @@ dirtyMaskFromSidecars(const GridBatchData &newGrid,
     }
 
     // NaN-init the projection target. `ops::inject` writes only
-    // ijk-overlap slots, so non-overlap slots keep their NaN — and
+    // ijk-overlap slots, so non-overlap slots keep their NaN -- and
     // NaN comparison with anything returns True, giving us "not in
-    // old grid" ⇒ dirty automatically.
+    // old grid" => dirty automatically.
     torch::Tensor projected = torch::full(newSidecar.sizes(), std::nan(""), newSidecar.options());
 
     JaggedTensor projectedJt = newGrid.jaggedTensor(projected);

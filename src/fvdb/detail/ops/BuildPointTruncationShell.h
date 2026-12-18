@@ -19,10 +19,10 @@ namespace ops {
 /// Composition of two topology primitives that together define the
 /// minimal set of voxels a TSDF-fusion pass must touch:
 ///
-///   1. `buildGridFromPoints(points, voxelSize, origin)` — one active
+///   1. `buildGridFromPoints(points, voxelSize, origin)` -- one active
 ///      voxel per occupied cell in world space.
 ///   2. `dilateGrid(numPadVoxels)` where
-///      `numPadVoxels = ceil(truncationMargin / voxelSize)` — expand
+///      `numPadVoxels = ceil(truncationMargin / voxelSize)` -- expand
 ///      by the truncation-band radius so every voxel within
 ///      `truncationMargin` of any point is active.
 ///
@@ -30,7 +30,7 @@ namespace ops {
 /// integrators. Non-finite points are dropped before the grid is built;
 /// a batch item with no finite points gets a voxel-less grid.
 ///
-/// `points` is a JaggedTensor `[B, N_i, 3]` — each batch item may
+/// `points` is a JaggedTensor `[B, N_i, 3]` -- each batch item may
 /// have a different number of input points. `grid` is used only for
 /// its per-batch voxel sizes + origins (the truncation-shell output
 /// has a different active-voxel set).

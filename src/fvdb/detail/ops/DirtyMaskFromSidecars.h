@@ -23,7 +23,7 @@ namespace ops {
 ///
 /// Semantics per output voxel `v` in `newGrid`:
 ///
-///   - If `v.ijk` is **not** in `oldGrid`: the voxel is new → marked
+///   - If `v.ijk` is **not** in `oldGrid`: the voxel is new -> marked
 ///     dirty.
 ///   - If `v.ijk` IS in `oldGrid` at some `w` and
 ///     `newSidecar[v] == oldSidecar[w]` (elementwise equality across
@@ -31,13 +31,13 @@ namespace ops {
 ///   - Otherwise: dirty.
 ///
 /// Multi-channel sidecars (2-D `[num_voxels, C]`) reduce via
-/// "any channel differs" → per-voxel bool.
+/// "any channel differs" -> per-voxel bool.
 ///
 /// Both sidecars must have a floating-point dtype, because we use the
 /// NaN != anything trick to flag "voxel not present in old grid"
 /// without needing a separate overlap mask pass (NaN-init the
 /// projection target, inject only writes ijk-overlap slots, then
-/// `new != projection` gives dirty — NaN comparison is always True
+/// `new != projection` gives dirty -- NaN comparison is always True
 /// so non-overlap slots automatically flag as dirty).
 ///
 /// @param newGrid      Grid whose voxel set we compute the mask on.

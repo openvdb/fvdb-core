@@ -15,7 +15,7 @@ Coverage:
   - Flags voxels absent from old grid as dirty.
   - Does NOT flag voxels present in both grids with identical values.
   - Multi-channel sidecars reduce via "any channel differs".
-  - Empty old grid → everything dirty.
+  - Empty old grid -> everything dirty.
 * ``compute_esdf_incremental(dirty_mask=all_false)`` keeps the previous
   values when the parameters match, and still applies a new
   ``max_distance``.
@@ -30,6 +30,8 @@ import pytest
 import torch
 
 import fvdb
+
+_CUDA = pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))
 
 
 def _sphere_tsdf(vs=0.05, dims=20, ijk_min=-10, radius=0.35, trunc=0.15, device="cuda"):
@@ -52,7 +54,7 @@ def _sphere_tsdf(vs=0.05, dims=20, ijk_min=-10, radius=0.35, trunc=0.15, device=
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
+@pytest.mark.parametrize("device", [_CUDA, "cpu"])
 def test_dirty_mask_flags_new_and_changed(device):
     """Classic three-voxel case: one unchanged, one value-changed,
     one new."""
@@ -75,9 +77,9 @@ def test_dirty_mask_flags_new_and_changed(device):
     assert dirty.cpu().tolist() == [False, True, True]
 
 
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
+@pytest.mark.parametrize("device", [_CUDA, "cpu"])
 def test_dirty_mask_all_unchanged_is_all_false(device):
-    """Two identical grids + identical sidecars → no voxels dirty."""
+    """Two identical grids + identical sidecars -> no voxels dirty."""
     g, tsdf, _ = _sphere_tsdf(device=device)
     dirty = fvdb.functional.dirty_mask_from_sidecars_single(
         g,
@@ -88,9 +90,9 @@ def test_dirty_mask_all_unchanged_is_all_false(device):
     assert not dirty.any().item()
 
 
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
+@pytest.mark.parametrize("device", [_CUDA, "cpu"])
 def test_dirty_mask_empty_old_is_all_true(device):
-    """Old grid has zero voxels → every voxel in new grid is "new" →
+    """Old grid has zero voxels -> every voxel in new grid is "new" ->
     every entry dirty. Exercises the fast-path in the C++ helper."""
     empty = fvdb.Grid.from_zero_voxels(
         voxel_size=0.1,
@@ -109,7 +111,7 @@ def test_dirty_mask_empty_old_is_all_true(device):
     assert dirty.all().item()
 
 
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
+@pytest.mark.parametrize("device", [_CUDA, "cpu"])
 def test_dirty_mask_multichannel_any_differs(device):
     """Multi-channel sidecars: voxel is dirty iff ANY channel differs."""
     ijk = torch.tensor([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=torch.int32)
@@ -133,7 +135,7 @@ def test_dirty_mask_multichannel_any_differs(device):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", [_CUDA])
 def test_esdf_incremental_all_false_dirty_keeps_values(device):
     """An all-false dirty mask seeds nothing, so with the same parameters
     the result equals the previous ESDF. A smaller max_distance still
@@ -167,7 +169,7 @@ def test_esdf_incremental_all_false_dirty_keeps_values(device):
     assert smaller.abs().max().item() <= 0.1 + 1e-6
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", [_CUDA])
 def test_esdf_incremental_all_true_matches_no_mask(device):
     """All-true dirty mask is equivalent to no-mask: every voxel seeds,
     so the sweep runs the full propagation. Output must be bit-
@@ -199,12 +201,12 @@ def test_esdf_incremental_all_true_matches_no_mask(device):
         truncation_distance=trunc,
         max_distance=max_dist,
     )
-    # Monotone-min is deterministic on these inputs; same seed set ⇒
+    # Monotone-min is deterministic on these inputs; same seed set =>
     # byte-for-byte identical output.
     assert torch.equal(esdf_dirty, esdf_nomask)
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", [_CUDA])
 def test_esdf_incremental_partial_dirty_preserves_clean_region(device):
     """Partial dirty mask: half the seed-band voxels are marked dirty.
     The ESDF values on voxels far from the dirty region should match
@@ -233,7 +235,7 @@ def test_esdf_incremental_partial_dirty_preserves_clean_region(device):
         dirty_mask=dirty,
     )
 
-    # Same grid structure (incremental uses merge → topology identical
+    # Same grid structure (incremental uses merge -> topology identical
     # to prev in the static-TSDF case).
     assert out_grid.num_voxels == prev_grid.num_voxels
 
@@ -246,7 +248,7 @@ def test_esdf_incremental_partial_dirty_preserves_clean_region(device):
         assert torch.equal(out_esdf[far_from_dirty], prev_esdf[far_from_dirty])
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", [_CUDA])
 def test_esdf_incremental_no_mask_unchanged_behaviour(device):
     """Passing ``dirty_mask=None`` (the default) is backward-
     compatible: produces the same output as before this feature
@@ -273,7 +275,7 @@ def test_esdf_incremental_no_mask_unchanged_behaviour(device):
     assert torch.equal(esdf_nomask, prev_esdf)
 
 
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("device", [_CUDA])
 def test_full_pipeline_dirty_mask_workflow(device):
     """End-to-end demonstration that a user can (a) integrate a TSDF
     sweep, (b) compute a dirty mask from pre/post weights, (c) pass
@@ -320,7 +322,7 @@ def test_full_pipeline_dirty_mask_workflow(device):
         max_distance=max_dist,
     )
 
-    # Frame 1: identical points (simulated "no motion") → no change.
+    # Frame 1: identical points (simulated "no motion") -> no change.
     g1, tsdf2, w2 = g0.integrate_tsdf_from_points(
         truncation_distance=trunc,
         points=pts1,
@@ -330,7 +332,7 @@ def test_full_pipeline_dirty_mask_workflow(device):
     )
     # Compute dirty mask from weights diff (the integrator grew w1+=1
     # everywhere it re-observed; but since it's the same sweep, all
-    # voxels that were touched in frame 0 are touched again — so
+    # voxels that were touched in frame 0 are touched again -- so
     # "dirty" here means "values changed". Some voxels *will* be
     # dirty because weights grow monotonically with each observation.
     dirty = fvdb.functional.dirty_mask_from_sidecars_single(

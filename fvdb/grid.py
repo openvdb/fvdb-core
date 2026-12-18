@@ -879,7 +879,7 @@ class Grid:
         keep_mask = magnitude > prune_threshold
 
         if keep_mask.all().item():
-            # Nothing to prune — return topology unchanged, saving a
+            # Nothing to prune -- return topology unchanged, saving a
             # pruneGrid call and the associated inject.
             return self, decayed, list(extra_sidecars)
 
@@ -1669,7 +1669,7 @@ class Grid:
         Build the mask with
         :func:`fvdb.functional.dirty_mask_from_sidecars_single`
         (pass ``(new_grid, new_weights, old_grid, old_weights)``) or
-        author any user-level predicate — it's just a bool tensor.
+        author any user-level predicate -- it's just a bool tensor.
 
         Args:
             tsdf (torch.Tensor): ``[num_voxels]`` current TSDF values.

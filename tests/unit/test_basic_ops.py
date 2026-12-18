@@ -3234,6 +3234,7 @@ class TestBasicOps(unittest.TestCase):
         g_s, t_s, _ = grid.integrate_tsdf_frames(trunc, K, E, zeros, zeros.clone(), depth, carve_free_space=False)
         self.assertAlmostEqual(tsdf_at(g_s, t_s, old_surface), 0.0, places=5)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_integrate_tsdf_from_points_frames_matches_sequential(self):
         """
         ``Grid.integrate_tsdf_from_points_frames`` runs N LiDAR sweeps
@@ -3314,11 +3315,13 @@ class TestBasicOps(unittest.TestCase):
         # `rayWalkIntegrateKernel`; assert within a 10-ULP tolerance.
         torch.testing.assert_close(t_bat, t_ref, atol=2e-6, rtol=1e-5)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_integrate_tsdf_frames_fp16(self):
         """
         Verify the fp16 integrate_tsdf_frames path produces a valid
         output -- same ijk topology contract, tsdf/weights tensors in
-        fp16, and results within fp16 precision of the fp32 baseline.
+        fp16, and results within fp16 precision of an fp32 run on the
+        same fp16-rounded inputs.
         This is the headline "halves accumulated-grid memory" path
         that reality-capture pipelines rely on; we want to catch
         regressions of its dispatch.
@@ -3384,6 +3387,27 @@ class TestBasicOps(unittest.TestCase):
         # Weights should be non-negative.
         self.assertTrue((w16 >= 0).all())
         self.assertTrue((w32 >= 0).all())
+
+        # Compare with an fp32 run on the same inputs rounded to fp16. That
+        # isolates the fp16 dispatch: rounding the depth and poses alone moves
+        # some voxel projections into a neighbouring pixel, so a few percent
+        # of voxels differ from the unrounded fp32 run by up to the full band.
+        g = fv.Grid.from_dense([24, 24, 24], [-12, -12, -12], voxel_size=voxel_size, device=device)
+        zeros = torch.zeros(g.num_voxels, device=device)
+        g_ref, t_ref, w_ref = g.integrate_tsdf_frames(
+            truncation_distance=trunc,
+            projection_matrices=K.half().float(),
+            cam_to_world_matrices=E.half().float(),
+            tsdf=zeros,
+            weights=zeros.clone(),
+            depth_images=depth.half().float(),
+        )
+        idx = g16.ijk_to_index(g_ref.ijk)
+        shared = idx >= 0
+        self.assertGreater(shared.float().mean().item(), 0.99)
+        torch.testing.assert_close(w16[idx[shared]].float(), w_ref[shared], atol=0, rtol=0)
+        # fp16 stores values in [-1, 1] to within 2**-11.
+        torch.testing.assert_close(t16[idx[shared]].float(), t_ref[shared], atol=1e-3, rtol=0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for integrate_tsdf_from_points")
     def test_integrate_tsdf_from_points_return_contract_matches_depth(self):

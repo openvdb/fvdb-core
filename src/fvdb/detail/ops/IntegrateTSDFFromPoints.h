@@ -20,11 +20,12 @@ namespace ops {
 ///        proxy).
 ///
 /// For each point we walk voxels from `sensorOrigins[b]` toward the
-/// point endpoint via HDDA over the union-grid topology, updating the
-/// TSDF and weight at each active voxel via lock-free atomicAdd in
-/// running-sum form. The topology for the new scan is constructed by
-/// `buildPointTruncationShell(points, grid, truncationMargin)` — the
-/// same primitive the depth-image integrator uses — then merged with
+/// point endpoint via HDDA over the union-grid topology, adding this
+/// call's samples into lock-free atomicAdd accumulators, which are then
+/// blended into the existing running averages. Voxels that no ray
+/// touches keep their input values exactly. The topology for the new scan is constructed by
+/// `buildPointTruncationShell(points, grid, truncationMargin)` -- the
+/// same primitive the depth-image integrator uses -- then merged with
 /// the existing grid.
 ///
 /// This mirrors the VDBFusion / nvblox LiDAR integration surface so
@@ -65,7 +66,7 @@ integrateTSDFFromPoints(const c10::intrusive_ptr<GridBatchData> grid,
 ///        feature vector (e.g. RGB colour) into per-voxel features.
 ///
 /// Feature dtype must match `tsdf.scalar_type()` OR be `uint8` (for
-/// RGB colours — matches the convention used by the depth-image
+/// RGB colours -- matches the convention used by the depth-image
 /// integrator's `integrateTSDFWithFeatures`).
 std::tuple<c10::intrusive_ptr<GridBatchData>, JaggedTensor, JaggedTensor, JaggedTensor>
 integrateTSDFFromPointsWithFeatures(const c10::intrusive_ptr<GridBatchData> grid,
@@ -87,9 +88,10 @@ integrateTSDFFromPointsWithFeatures(const c10::intrusive_ptr<GridBatchData> grid
 /// tsdf, weights, carveFreeSpace)`: the topology grows incrementally
 /// frame-by-frame (exactly the same way the per-frame loop does), and
 /// the final (grid, tsdf, weights) is the union over all frames'
-/// truncation shells with the ray-walk integrated values. Bit-
-/// identical to the sequential reference is pinned by
-/// `test_integrate_tsdf_from_points_frames_matches_sequential`.
+/// truncation shells with the ray-walk integrated values. The weights
+/// match the sequential reference exactly and the TSDF matches it to
+/// float rounding (the atomic sums are not order-deterministic), as
+/// `test_integrate_tsdf_from_points_frames_matches_sequential` checks.
 ///
 /// The win over a Python-level `for` loop is purely the removal of
 /// per-frame JaggedTensor / GridBatchData rewrapping + Python
