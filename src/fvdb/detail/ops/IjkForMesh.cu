@@ -11,8 +11,6 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 
-#include <cub/cub.cuh>
-
 #include <stdio.h>
 
 namespace fvdb {

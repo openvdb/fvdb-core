@@ -3,7 +3,7 @@
 
 #include "examples/scan_lib.h"
 
-#include <cub/cub.cuh>
+#include <cub/device/device_scan.cuh>
 
 #include <stdexcept>
 #include <string>
