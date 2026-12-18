@@ -10,15 +10,16 @@
 //   1. Build topology: union of existing grid and truncation shell of
 //      new points (via the shared `buildPointTruncationShell` primitive
 //      that the depth integrator also uses).
-//   2. Seed kernel: initialise (sum_w_sdf, sum_w, sum_w_feat) on the
-//      union grid from the existing (tsdf, weights, features) on the
-//      base grid (or zero where the voxel is new).
+//   2. Carry-forward kernel: copy the existing (tsdf, weights, features)
+//      from the base grid onto the union grid unchanged (zero where the
+//      voxel is new).
 //   3. Ray-walk kernel: one thread per point. HDDA-walks active voxels
 //      along the ray; within the truncation / free-space bands, does
-//      atomicAdd updates on the three running-sum accumulators.
-//   4. Normalise kernel: divides sum_w_sdf / sum_w -> tsdf,
-//      sum_w_feat / sum_w -> features. sum_w stays as the per-voxel
-//      weight.
+//      atomicAdd updates on three zero-initialised accumulators that hold
+//      only this call's samples (sum_w_sdf, sum_w, sum_w_feat).
+//   4. Blend kernel: where sum_w > 0, blends the carried-forward values
+//      with this call's sums, (old * old_w + sum_w_x) / (old_w + sum_w).
+//      Voxels no ray touched keep their carried-forward values exactly.
 
 #include <fvdb/GridBatchData.h>
 #include <fvdb/JaggedTensor.h>
@@ -48,6 +49,7 @@
 
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace fvdb::detail::ops {
@@ -59,36 +61,32 @@ using LeafNodeType                 = nanovdb::NanoGrid<GridT>::LeafNodeType;
 constexpr uint64_t VOXELS_PER_LEAF = nanovdb::NanoTree<GridT>::LeafNodeType::NUM_VALUES;
 
 // -------------------------------------------------------------------------
-// M1: seed kernel.
+// M1: carry-forward kernel.
 //
-// For each active voxel in the union grid, initialise the running-sum
-// accumulators from the base grid's (tsdf, weights, features) if the
-// voxel already exists there, otherwise zero.
+// For each active voxel in the union grid, copy the base grid's (tsdf,
+// weights, features) into the outputs if the voxel already exists there,
+// otherwise write zero. Values are copied in their own dtype, so voxels no
+// ray touches come out bit-identical to the input (the same carry-forward
+// the depth integrator does), and `dirty_mask_from_sidecars` sees them as
+// unchanged.
 //
-// One fused pass writes every accumulator. Seeding instead with ops::inject
-// (zero-fill, then one leaf-mask copy per accumulator of base-grid weighted
-// sums) measured 8-21% slower end to end: its kernels alone are slower than
-// this one, before the extra fills and products.
-//
-// The accumulators hold weighted sums at this stage (tsdf * weight,
-// features * weight). They use the op-math type of the sidecar dtype
-// (float for fp16, double for fp64), so many rays per voxel per frame
-// don't lose precision. The normalise pass divides by the accumulated
-// weight and writes the sidecar dtype.
+// One fused pass writes every output. Doing this instead with ops::inject
+// (zero-fill, then one leaf-mask copy per sidecar) measured slower end to
+// end in an earlier version of this pipeline.
 // -------------------------------------------------------------------------
 
-template <typename ScalarDataType, typename AccumT, typename FeatureAccumT>
+template <typename ScalarDataType, typename FeatureDataType>
 __global__ void
-seedAccumulatorsFromBaseGridKernel(const fvdb::BatchGridAccessor baseGridAcc,
-                                   const fvdb::BatchGridAccessor unionGridAcc,
-                                   const bool hasFeatures,
-                                   const int64_t featureDim,
-                                   const fvdb::JaggedRAcc64<ScalarDataType, 1> tsdfAcc,
-                                   const fvdb::JaggedRAcc64<ScalarDataType, 1> weightsAcc,
-                                   const fvdb::JaggedRAcc64<FeatureAccumT, 2> featuresAsAccumAcc,
-                                   fvdb::TorchRAcc64<AccumT, 1> tsdfAccumAcc,
-                                   fvdb::TorchRAcc64<AccumT, 1> weightsAccumAcc,
-                                   fvdb::TorchRAcc64<FeatureAccumT, 2> outFeaturesAccumAcc) {
+carryForwardBaseGridKernel(const fvdb::BatchGridAccessor baseGridAcc,
+                           const fvdb::BatchGridAccessor unionGridAcc,
+                           const bool hasFeatures,
+                           const int64_t featureDim,
+                           const fvdb::JaggedRAcc64<ScalarDataType, 1> tsdfAcc,
+                           const fvdb::JaggedRAcc64<ScalarDataType, 1> weightsAcc,
+                           const fvdb::JaggedRAcc64<FeatureDataType, 2> featuresAcc,
+                           fvdb::TorchRAcc64<ScalarDataType, 1> outTsdfAcc,
+                           fvdb::TorchRAcc64<ScalarDataType, 1> outWeightsAcc,
+                           fvdb::TorchRAcc64<FeatureDataType, 2> outFeaturesAcc) {
     const uint64_t problemSize = unionGridAcc.totalLeaves() * VOXELS_PER_LEAF;
     for (uint64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < problemSize;
          idx += blockDim.x * gridDim.x) {
@@ -116,22 +114,19 @@ seedAccumulatorsFromBaseGridKernel(const fvdb::BatchGridAccessor baseGridAcc,
         if (inBase) {
             const int64_t baseOffset =
                 baseGridAcc.voxelOffset(batchIdx) + static_cast<int64_t>(baseAcc.getValue(ijk)) - 1;
-            const AccumT oldW                 = static_cast<AccumT>(weightsAcc.data()[baseOffset]);
-            const AccumT oldT                 = static_cast<AccumT>(tsdfAcc.data()[baseOffset]);
-            tsdfAccumAcc[unionWriteOffset]    = oldT * oldW;
-            weightsAccumAcc[unionWriteOffset] = oldW;
+            outTsdfAcc[unionWriteOffset]    = tsdfAcc.data()[baseOffset];
+            outWeightsAcc[unionWriteOffset] = weightsAcc.data()[baseOffset];
             if (hasFeatures) {
                 for (int64_t d = 0; d < featureDim; ++d) {
-                    outFeaturesAccumAcc[unionWriteOffset][d] =
-                        featuresAsAccumAcc.data()[baseOffset][d] * static_cast<FeatureAccumT>(oldW);
+                    outFeaturesAcc[unionWriteOffset][d] = featuresAcc.data()[baseOffset][d];
                 }
             }
         } else {
-            tsdfAccumAcc[unionWriteOffset]    = AccumT(0);
-            weightsAccumAcc[unionWriteOffset] = AccumT(0);
+            outTsdfAcc[unionWriteOffset]    = ScalarDataType(0);
+            outWeightsAcc[unionWriteOffset] = ScalarDataType(0);
             if (hasFeatures) {
                 for (int64_t d = 0; d < featureDim; ++d) {
-                    outFeaturesAccumAcc[unionWriteOffset][d] = FeatureAccumT(0);
+                    outFeaturesAcc[unionWriteOffset][d] = FeatureDataType(0);
                 }
             }
         }
@@ -152,9 +147,11 @@ seedAccumulatorsFromBaseGridKernel(const fvdb::BatchGridAccessor baseGridAcc,
 //   - in front of endpoint (free space) and `carveFreeSpace`:
 //     write tsdf = +1, weight = 1.
 //   - free-space without carving: skip.
-// Updates go via atomicAdd on the running-sum accumulators; the
-// running-sum form is what makes the concurrent updates lock-free
-// (see the `seedAccumulatorsFromBaseGridKernel` note).
+// Updates go via atomicAdd on zero-initialised accumulators that hold
+// only this call's samples; the sum form is what makes the concurrent
+// updates lock-free. The accumulators use the op-math type of the
+// sidecar dtype (float for fp16, double for fp64), so many rays per
+// voxel don't lose precision.
 // -------------------------------------------------------------------------
 
 template <typename ScalarDataType,
@@ -172,7 +169,7 @@ rayWalkIntegrateKernel(const fvdb::BatchGridAccessor unionGridAcc,
                        const bool carveFreeSpace,
                        fvdb::TorchRAcc64<AccumT, 1> tsdfAccumAcc,
                        fvdb::TorchRAcc64<AccumT, 1> weightsAccumAcc,
-                       fvdb::TorchRAcc64<FeatureAccumT, 2> outFeaturesAccumAcc) {
+                       fvdb::TorchRAcc64<FeatureAccumT, 2> featuresAccumAcc) {
     using MathT = at::opmath_type<ScalarDataType>;
     using Vec3T = nanovdb::math::Vec3<MathT>;
     using RayT  = nanovdb::math::Ray<MathT>;
@@ -295,7 +292,7 @@ rayWalkIntegrateKernel(const fvdb::BatchGridAccessor unionGridAcc,
             for (int64_t d = 0; d < featureDim; ++d) {
                 const FeatureAccumT featVal =
                     static_cast<FeatureAccumT>(pointFeaturesAcc.data()[pointIdx][d]);
-                atomAdd(&outFeaturesAccumAcc[writeOffset][d],
+                atomAdd(&featuresAccumAcc[writeOffset][d],
                         static_cast<FeatureAccumT>(featVal *
                                                    static_cast<FeatureAccumT>(kSampleWeight)));
             }
@@ -304,58 +301,74 @@ rayWalkIntegrateKernel(const fvdb::BatchGridAccessor unionGridAcc,
 }
 
 // -------------------------------------------------------------------------
-// M3: normalise kernel.
+// M3: blend kernel.
 //
-// After the ray-walk accumulations, outTsdf and outFeatures hold
-// running sums of (tsdf * weight) and (feature * weight). Divide by
-// outWeights to recover the running-average form that the public TSDF
-// API contract expects. Voxels that received no updates (weights ==
-// 0) are left at zero (reasonable — signals "no observation").
+// The outputs hold the carried-forward base values and the accumulators
+// hold this call's sums of (tsdf * weight), weight and (feature * weight).
+// Where this call added weight, blend the two running averages:
+//   x = (x_old * w_old + sum_w_x) / (w_old + sum_w).
+// Voxels this call did not touch are left exactly as carried forward,
+// including base voxels with zero weight but a non-zero stored value.
 // -------------------------------------------------------------------------
 
-// The accumulators may alias the outputs (when the op-math type equals the
-// sidecar dtype); each thread reads its own slot before writing it.
+// Integer features (uint8) are rounded to nearest and clamped to the
+// dtype's range; a plain cast would truncate a quotient such as 36.999996
+// down to 36.
+template <typename FeatureDataType, typename FeatureAccumT>
+__device__ inline FeatureDataType
+featureFromAccum(const FeatureAccumT value) {
+    if constexpr (std::is_integral_v<FeatureDataType>) {
+        const FeatureAccumT lo =
+            static_cast<FeatureAccumT>(std::numeric_limits<FeatureDataType>::min());
+        const FeatureAccumT hi =
+            static_cast<FeatureAccumT>(std::numeric_limits<FeatureDataType>::max());
+        const FeatureAccumT r = ::round(value);
+        return static_cast<FeatureDataType>(r < lo ? lo : (r > hi ? hi : r));
+    } else {
+        return static_cast<FeatureDataType>(value);
+    }
+}
+
 template <typename ScalarDataType,
           typename AccumT,
           typename FeatureDataType,
           typename FeatureAccumT>
 __global__ void
-normaliseAccumulatorsKernel(
-    const int64_t totalVoxels,
-    const bool hasFeatures,
-    const int64_t featureDim,
-    const torch::PackedTensorAccessor64<AccumT, 1> tsdfAccumAcc,
-    const torch::PackedTensorAccessor64<AccumT, 1> weightsAccumAcc,
-    const torch::PackedTensorAccessor64<FeatureAccumT, 2> outFeaturesAccumAcc,
-    torch::PackedTensorAccessor64<ScalarDataType, 1> outTsdfAcc,
-    torch::PackedTensorAccessor64<ScalarDataType, 1> outWeightsAcc,
-    torch::PackedTensorAccessor64<FeatureDataType, 2> outFeaturesAcc) {
+blendAccumulatorsKernel(const int64_t totalVoxels,
+                        const bool hasFeatures,
+                        const int64_t featureDim,
+                        const torch::PackedTensorAccessor64<AccumT, 1> sumTsdfAcc,
+                        const torch::PackedTensorAccessor64<AccumT, 1> sumWeightsAcc,
+                        const torch::PackedTensorAccessor64<FeatureAccumT, 2> sumFeaturesAcc,
+                        torch::PackedTensorAccessor64<ScalarDataType, 1> outTsdfAcc,
+                        torch::PackedTensorAccessor64<ScalarDataType, 1> outWeightsAcc,
+                        torch::PackedTensorAccessor64<FeatureDataType, 2> outFeaturesAcc) {
     const int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= totalVoxels) {
         return;
     }
 
-    const AccumT w     = weightsAccumAcc[idx];
-    const AccumT tsdfW = tsdfAccumAcc[idx];
+    const AccumT sumW = sumWeightsAcc[idx];
+    if (!(sumW > AccumT(0))) {
+        return; // no sample this call: keep the carried-forward values
+    }
+
+    const AccumT oldW = static_cast<AccumT>(outWeightsAcc[idx]);
+    const AccumT oldT = static_cast<AccumT>(outTsdfAcc[idx]);
+    const AccumT w    = oldW + sumW;
+    outTsdfAcc[idx]   = static_cast<ScalarDataType>((oldT * oldW + sumTsdfAcc[idx]) / w);
     // A voxel crossed by many rays can exceed the sidecar dtype's range (65504
     // for fp16); saturate rather than store inf, which would turn the next
     // frame's tsdf * weight into NaN.
     const AccumT wMax  = static_cast<AccumT>(std::numeric_limits<ScalarDataType>::max());
     outWeightsAcc[idx] = static_cast<ScalarDataType>(w < wMax ? w : wMax);
-    if (w > AccumT(0)) {
-        outTsdfAcc[idx] = static_cast<ScalarDataType>(tsdfW / w);
-        if (hasFeatures) {
-            for (int64_t d = 0; d < featureDim; ++d) {
-                outFeaturesAcc[idx][d] = static_cast<FeatureDataType>(
-                    outFeaturesAccumAcc[idx][d] / static_cast<FeatureAccumT>(w));
-            }
-        }
-    } else {
-        outTsdfAcc[idx] = ScalarDataType(0);
-        if (hasFeatures) {
-            for (int64_t d = 0; d < featureDim; ++d) {
-                outFeaturesAcc[idx][d] = FeatureDataType(0);
-            }
+    if (hasFeatures) {
+        const FeatureAccumT oldWF = static_cast<FeatureAccumT>(oldW);
+        const FeatureAccumT wF    = static_cast<FeatureAccumT>(w);
+        for (int64_t d = 0; d < featureDim; ++d) {
+            const FeatureAccumT oldF = static_cast<FeatureAccumT>(outFeaturesAcc[idx][d]);
+            outFeaturesAcc[idx][d] =
+                featureFromAccum<FeatureDataType>((oldF * oldWF + sumFeaturesAcc[idx][d]) / wF);
         }
     }
 }
@@ -420,58 +433,20 @@ doIntegrateFromPoints(const double truncationMargin,
         "integrateTSDFFromPointsKernel",
         AT_WRAP([&] {
             DISPATCH_FEATURE_TYPE_LIDAR(scalar_t, features.scalar_type(), [&] {
-                // TSDF / weight accumulators in the op-math type. fp32 and
-                // fp64 sidecars accumulate in place; fp16 gets fp32 buffers.
-                using accum_t                 = at::opmath_type<scalar_t>;
-                constexpr bool accumInSidecar = std::is_same_v<accum_t, scalar_t>;
+                // Accumulators for this call's samples only, zero-initialised,
+                // in the op-math type (float for fp16, double for fp64). They
+                // never alias the outputs, which hold the carried-forward
+                // base values until the blend pass.
+                using accum_t = at::opmath_type<scalar_t>;
                 const auto accumOpts =
                     outTsdf.options().dtype(c10::CppTypeToScalarType<accum_t>::value);
-                const torch::Tensor tsdfAccum =
-                    accumInSidecar ? outTsdf : torch::empty({totalOutVoxels}, accumOpts);
-                const torch::Tensor weightsAccum =
-                    accumInSidecar ? outWeights : torch::empty({totalOutVoxels}, accumOpts);
-
-                // Feature accumulator tensor (wider than the features when
-                // they are fp16 or uint8).
-                torch::Tensor outFeaturesAccum;
-                constexpr bool accumIsSame = std::is_same_v<feature_t, feature_accum_t>;
-                if (hasFeatures) {
-                    if constexpr (accumIsSame) {
-                        outFeaturesAccum = outFeatures;
-                    } else {
-                        outFeaturesAccum = torch::empty(
-                            {totalOutVoxels, featureDim},
-                            torch::TensorOptions()
-                                .dtype(c10::CppTypeToScalarType<feature_accum_t>::value)
-                                .device(outFeatures.device()));
-                    }
-                } else {
-                    outFeaturesAccum =
-                        torch::empty({0, 0},
-                                     torch::TensorOptions()
-                                         .dtype(c10::CppTypeToScalarType<feature_accum_t>::value)
-                                         .device(outTsdf.device()));
-                }
-
-                // Features base grid: reinterpret via the same accum
-                // dtype so the seed kernel (which reads from base) can
-                // use a single typed accessor. When features are uint8,
-                // we promote by an explicit cast in the seed kernel.
-                torch::Tensor featuresAsAccum;
-                if (hasFeatures) {
-                    if constexpr (accumIsSame) {
-                        featuresAsAccum = features.jdata();
-                    } else {
-                        featuresAsAccum =
-                            features.jdata().to(c10::CppTypeToScalarType<feature_accum_t>::value);
-                    }
-                } else {
-                    featuresAsAccum =
-                        torch::empty({0, 0},
-                                     torch::TensorOptions()
-                                         .dtype(c10::CppTypeToScalarType<feature_accum_t>::value)
-                                         .device(outTsdf.device()));
-                }
+                const torch::Tensor tsdfAccum    = torch::zeros({totalOutVoxels}, accumOpts);
+                const torch::Tensor weightsAccum = torch::zeros({totalOutVoxels}, accumOpts);
+                const auto featureAccumOpts =
+                    outTsdf.options().dtype(c10::CppTypeToScalarType<feature_accum_t>::value);
+                const torch::Tensor featuresAccum =
+                    hasFeatures ? torch::zeros({totalOutVoxels, featureDim}, featureAccumOpts)
+                                : torch::empty({0, 0}, featureAccumOpts);
 
                 const auto stream = at::cuda::getCurrentCUDAStream();
 
@@ -485,57 +460,41 @@ doIntegrateFromPoints(const double truncationMargin,
                     tsdfAccum.packed_accessor64<accum_t, 1, torch::RestrictPtrTraits>();
                 auto weightsAccumAcc =
                     weightsAccum.packed_accessor64<accum_t, 1, torch::RestrictPtrTraits>();
-                // Reinterpret features/jagged features as an accessor
-                // with the accumulator's dtype; when features are
-                // uint8 we already up-converted above, otherwise this
-                // is the identity (accum == feature dtype).
-                //
-                // In the no-features case we construct a sentinel JT
+                auto featuresAccumAcc =
+                    featuresAccum.packed_accessor64<feature_accum_t, 2, torch::RestrictPtrTraits>();
+
+                // Base-grid features as a 2-D jagged accessor in their own
+                // dtype. In the no-features case we construct a sentinel JT
                 // over an empty tensor (jidx empty, jlidx empty) so
-                // JaggedTensor::from_data_indices_and_list_ids' size
-                // check doesn't mis-trigger against the tsdf JT's
-                // `size(0) = totalVoxels` indices tensor. The kernels
-                // guard with `if (hasFeatures)` before dereferencing
-                // the accessor, so the contents are never read.
-                torch::Tensor featuresReinterp;
+                // JaggedTensor::from_data_indices_and_list_ids' size check
+                // doesn't mis-trigger against the tsdf JT's
+                // `size(0) = totalVoxels` indices tensor. The kernels guard
+                // with `if (hasFeatures)` before dereferencing the accessor,
+                // so the contents are never read.
+                JaggedTensor baseFeaturesJagged;
                 if (hasFeatures) {
-                    featuresReinterp =
-                        featuresAsAccum.reshape({featuresAsAccum.size(0), featureDim});
-                } else {
-                    featuresReinterp =
-                        torch::empty({0, 0},
-                                     torch::TensorOptions()
-                                         .dtype(c10::CppTypeToScalarType<feature_accum_t>::value)
-                                         .device(outTsdf.device()));
-                }
-                JaggedTensor featuresAsAccumJagged;
-                if (hasFeatures) {
-                    featuresAsAccumJagged =
-                        JaggedTensor::from_data_indices_and_list_ids(featuresReinterp,
-                                                                     features.jidx(),
-                                                                     features.jlidx(),
-                                                                     features.num_outer_lists());
+                    baseFeaturesJagged = JaggedTensor::from_data_indices_and_list_ids(
+                        features.jdata().reshape({features.jdata().size(0), featureDim}),
+                        features.jidx(),
+                        features.jlidx(),
+                        features.num_outer_lists());
                 } else {
                     auto idxOpts =
                         torch::TensorOptions().dtype(fvdb::JIdxScalarType).device(outTsdf.device());
-                    featuresAsAccumJagged =
-                        JaggedTensor::from_data_indices_and_list_ids(featuresReinterp,
-                                                                     torch::empty({0}, idxOpts),
-                                                                     torch::empty({0, 1}, idxOpts),
-                                                                     /*num_tensors=*/1);
+                    baseFeaturesJagged = JaggedTensor::from_data_indices_and_list_ids(
+                        torch::empty({0, 0}, outFeatures.options()),
+                        torch::empty({0}, idxOpts),
+                        torch::empty({0, 1}, idxOpts),
+                        /*num_tensors=*/1);
                 }
-                auto featuresAsAccumAcc =
-                    featuresAsAccumJagged
-                        .packed_accessor64<feature_accum_t, 2, torch::RestrictPtrTraits>();
-                auto outFeaturesAccumAcc =
-                    outFeaturesAccum
-                        .packed_accessor64<feature_accum_t, 2, torch::RestrictPtrTraits>();
+                auto baseFeaturesAcc =
+                    baseFeaturesJagged.packed_accessor64<feature_t, 2, torch::RestrictPtrTraits>();
 
-                // Step 1: seed accumulators from the existing base grid.
+                // Step 1: carry the base grid's values forward onto the union grid.
                 {
                     const uint64_t problemSize = unionGrid.totalLeaves() * VOXELS_PER_LEAF;
                     const int64_t blocks       = GET_BLOCKS(problemSize, DEFAULT_BLOCK_DIM);
-                    seedAccumulatorsFromBaseGridKernel<scalar_t, accum_t, feature_accum_t>
+                    carryForwardBaseGridKernel<scalar_t, feature_t>
                         <<<blocks, DEFAULT_BLOCK_DIM, 0, stream.stream()>>>(
                             baseGrid.deviceAccessor(),
                             unionGrid.deviceAccessor(),
@@ -543,10 +502,11 @@ doIntegrateFromPoints(const double truncationMargin,
                             featureDim,
                             tsdfAcc,
                             weightsAcc,
-                            featuresAsAccumAcc,
-                            tsdfAccumAcc,
-                            weightsAccumAcc,
-                            outFeaturesAccumAcc);
+                            baseFeaturesAcc,
+                            outTsdf.packed_accessor64<scalar_t, 1, torch::RestrictPtrTraits>(),
+                            outWeights.packed_accessor64<scalar_t, 1, torch::RestrictPtrTraits>(),
+                            outFeatures
+                                .packed_accessor64<feature_t, 2, torch::RestrictPtrTraits>());
                     C10_CUDA_KERNEL_LAUNCH_CHECK();
                 }
 
@@ -573,21 +533,21 @@ doIntegrateFromPoints(const double truncationMargin,
                             carveFreeSpace,
                             tsdfAccumAcc,
                             weightsAccumAcc,
-                            outFeaturesAccumAcc);
+                            featuresAccumAcc);
                     C10_CUDA_KERNEL_LAUNCH_CHECK();
                 }
 
-                // Step 3: normalise accumulators into per-voxel TSDF / weights / features.
+                // Step 3: blend this call's sums into the carried-forward values.
                 {
                     const int64_t blocks = GET_BLOCKS(totalOutVoxels, DEFAULT_BLOCK_DIM);
-                    normaliseAccumulatorsKernel<scalar_t, accum_t, feature_t, feature_accum_t>
+                    blendAccumulatorsKernel<scalar_t, accum_t, feature_t, feature_accum_t>
                         <<<blocks, DEFAULT_BLOCK_DIM, 0, stream.stream()>>>(
                             totalOutVoxels,
                             hasFeatures,
                             featureDim,
                             tsdfAccum.packed_accessor64<accum_t, 1>(),
                             weightsAccum.packed_accessor64<accum_t, 1>(),
-                            outFeaturesAccum.packed_accessor64<feature_accum_t, 2>(),
+                            featuresAccum.packed_accessor64<feature_accum_t, 2>(),
                             outTsdf.packed_accessor64<scalar_t, 1>(),
                             outWeights.packed_accessor64<scalar_t, 1>(),
                             outFeatures.packed_accessor64<feature_t, 2>());
@@ -811,7 +771,7 @@ integrateTSDFFromPointsFrames(const c10::intrusive_ptr<GridBatchData> grid,
     // We deliberately do NOT thread this through `PersistentTSDFState`
     // because the LiDAR per-frame path (`doIntegrateFromPoints`)
     // already produces fresh output tensors each frame via its
-    // seed + ray-walk + normalize pipeline -- the state-holder's
+    // carry-forward + ray-walk + blend pipeline -- the state-holder's
     // grow-on-touch fast path can't fire here (the ray-walk
     // accumulator tensors are throwaway per-frame temporaries, not
     // persistent sidecars). Wrapping in `PersistentTSDFState` would
@@ -851,7 +811,7 @@ integrateTSDFFromPointsFrames(const c10::intrusive_ptr<GridBatchData> grid,
         // Step 1: union grid for THIS frame's shell + current accum.
         auto unionGrid = buildUnionGrid(accumGrid, ptsJagged, truncationMargin);
 
-        // Step 2: doIntegrateFromPoints (seed + ray-walk + normalize).
+        // Step 2: doIntegrateFromPoints (carry-forward + ray-walk + blend).
         // No features in this API (colour-features come via the
         // `*WithFeatures` variant; if we add a batched +features
         // entry point later, it plumbs features the same way as the
@@ -871,7 +831,7 @@ integrateTSDFFromPointsFrames(const c10::intrusive_ptr<GridBatchData> grid,
                                                                             emptyFeatures,
                                                                             carveFreeSpace);
 
-        // Swap state to the new union grid + freshly-normalised
+        // Swap state to the new union grid + freshly blended
         // sidecars. Old accumGrid / accumTsdf / accumWeights refs
         // drop out of scope here and any GPU memory they held is
         // reclaimed by the caching allocator on next allocation.

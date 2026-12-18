@@ -2541,6 +2541,62 @@ class TestBasicOps(unittest.TestCase):
         torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for integrate_tsdf_from_points")
+    def test_integrate_tsdf_from_points_carries_untouched_voxels_forward(self):
+        """
+        Voxels that no ray touches come back bit-identical, as the depth
+        integrator's carry-forward does: arbitrary fp32 TSDF values with
+        non-integer weights, uint8 features, and a zero-weight voxel with a
+        non-zero stored TSDF. Voxels the ray does touch blend this call's
+        sample into the old running average.
+        """
+        import fvdb as fv
+
+        device = "cuda"
+        voxel_size = 0.05
+        trunc = 3 * voxel_size
+        R = 0.3
+        grid = fv.Grid.from_dense(
+            dense_dims=[16, 16, 16], ijk_min=[-8, -8, -8], voxel_size=voxel_size, origin=0.0, device=device
+        )
+        gen = torch.Generator(device=device).manual_seed(0)
+        n = grid.num_voxels
+        tsdf = torch.rand(n, device=device, generator=gen) * 2 - 1
+        weights = torch.randint(1, 501, (n,), device=device, generator=gen).float() * 0.95
+        features = torch.randint(0, 256, (n, 3), device=device, generator=gen).to(torch.uint8)
+        corner = int(grid.ijk_to_index(torch.tensor([[-8, -8, -8]], device=device)).item())
+        tsdf[corner] = 1.0
+        weights[corner] = 0.0
+
+        new_grid, new_tsdf, new_weights, new_features = grid.integrate_tsdf_from_points(
+            truncation_distance=trunc,
+            points=torch.tensor([[R, 0.0, 0.0]], device=device),
+            sensor_origin=torch.zeros(3, device=device),
+            tsdf=tsdf,
+            weights=weights,
+            point_features=torch.tensor([[10, 20, 30]], device=device, dtype=torch.uint8),
+            features=features,
+            carve_free_space=True,
+        )
+
+        idx = new_grid.ijk_to_index(grid.ijk)
+        self.assertTrue(bool((idx >= 0).all()))
+        untouched = new_weights[idx] == weights
+        self.assertGreater(int(untouched.sum()), n // 2)
+        self.assertLess(int(untouched.sum()), n)
+        self.assertTrue(torch.equal(new_tsdf[idx][untouched], tsdf[untouched]))
+        self.assertTrue(torch.equal(new_features[idx][untouched], features[untouched]))
+        self.assertEqual(float(new_tsdf[idx[corner]]), 1.0)
+
+        # Carved free-space voxels on the ray each get one sample of +1.
+        ijk = grid.ijk
+        x = grid.voxel_to_world(ijk.float())[:, 0]
+        carved = (ijk[:, 1] == 0) & (ijk[:, 2] == 0) & (x >= 0) & (x < R - trunc - voxel_size)
+        self.assertGreater(int(carved.sum()), 0)
+        torch.testing.assert_close(new_weights[idx[carved]], weights[carved] + 1)
+        expected = (tsdf[carved] * weights[carved] + 1) / (weights[carved] + 1)
+        torch.testing.assert_close(new_tsdf[idx[carved]], expected)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for integrate_tsdf_from_points")
     def test_integrate_tsdf_from_points_off_axis_ray_hits_its_voxels(self):
         """
         fvdb voxels are centred on integer ijk, so voxel j spans
