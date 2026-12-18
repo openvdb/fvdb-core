@@ -183,6 +183,35 @@ class ConnectedComponentsTests(unittest.TestCase):
         self.assertEqual(labels.shape, (grid.num_voxels,))
 
     @parameterized.expand(_DEVICES)
+    def test_empty_inputs(self, device):
+        """Grids with no voxels and batches with no grids, unmasked and with an empty mask."""
+        dev = self._device(device)
+        no_voxels = torch.zeros(0, dtype=torch.bool, device=dev)
+        grid = fvdb.Grid.from_zero_voxels(device=dev)
+        for mask in (None, no_voxels):
+            labels, count = grid.connected_components(mask)
+            self.assertEqual(count, 0)
+            self.assertEqual(labels.shape, (0,))
+            self.assertEqual(labels.dtype, torch.int64)
+            self.assertEqual(labels.device, grid.device)
+
+        # A batch whose middle grid has no voxels.
+        ijk = torch.tensor([[0, 0, 0], [5, 5, 5]], dtype=torch.int32, device=dev)
+        batch = GridBatch.from_ijk(JaggedTensor([ijk, torch.zeros((0, 3), dtype=torch.int32, device=dev), ijk]))
+        for mask in (None, torch.ones(batch.total_voxels, dtype=torch.bool, device=dev)):
+            labels, counts = batch.connected_components(mask)
+            self.assertEqual(labels.joffsets.tolist(), [0, 2, 2, 4])
+            self.assertEqual(labels.jdata.tolist(), [0, 1, 0, 1])
+            self.assertEqual(counts.tolist(), [2, 0, 2])
+
+        batch = GridBatch.from_zero_grids(device=dev)
+        for mask in (None, no_voxels):
+            labels, counts = batch.connected_components(mask)
+            self.assertEqual(counts.shape, (0,))
+            self.assertEqual(labels.jdata.shape, (0,))
+            self.assertEqual(labels.joffsets.tolist(), [0])
+
+    @parameterized.expand(_DEVICES)
     def test_batch_matches_single_grids(self, device):
         dev = self._device(device)
         grids = [random_grid(dev, s, size=s * 4 + 8, density=0.3) for s in range(1, 4)]
