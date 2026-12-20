@@ -30,11 +30,9 @@ template <typename ScalarType>
 __global__ __launch_bounds__(DEFAULT_BLOCK_DIM) void
 unprojectDepthmapKernel(int64_t imageWidth,
                         int64_t imageHeight,
-                        const bool hasWeights,
                         fvdb::TorchRAcc64<ScalarType, 3> invProjMats,
                         fvdb::TorchRAcc64<ScalarType, 3> camToWorldMats,
                         fvdb::TorchRAcc64<ScalarType, 3> depthImages,
-                        fvdb::TorchRAcc64<ScalarType, 3> weightImages,
                         fvdb::TorchRAcc64<ScalarType, 3> outPoints) {
     using Vec3T = nanovdb::math::Vec3<ScalarType>;
     using Vec4T = nanovdb::math::Vec4<ScalarType>;
@@ -80,15 +78,7 @@ unprojectDepthmapKernel(int64_t imageWidth,
             continue;
         }
 
-        // A pixel whose fusion weight is zero is one integrateTSDFKernel is guaranteed to skip,
-        // so it must not contribute to the grid bounds either: its depth is unconstrained, and
-        // unprojecting it would grow the allocation around a sample that can never be
-        // integrated. Collapsing such pixels onto the camera origin (depth 0) drops their
-        // influence while keeping this kernel's dense one-point-per-pixel output shape.
-        const bool pixelDropped =
-            hasWeights && !(static_cast<float>(weightImages[batchIdx][rowIdx][colIdx]) > 0.0f);
-        const auto depth = pixelDropped ? ScalarType(0) : depthImages[batchIdx][rowIdx][colIdx];
-
+        const auto depth           = depthImages[batchIdx][rowIdx][colIdx];
         const Vec3T screenSpacePos = {
             static_cast<ScalarType>(colIdx), static_cast<ScalarType>(rowIdx), ScalarType(1)};
         const Vec3T camSpacePos = (sharedInvProjMats[batchIdx] * screenSpacePos) * depth;
@@ -326,14 +316,10 @@ integrateTSDFKernel(const ScalarDataType truncationMargin,
 
 torch::Tensor
 unprojectDepthMapToPoints(const torch::Tensor &depthImages,
-                          const torch::Tensor &weightImages,
                           const torch::Tensor &projectionMatrices,
                           const torch::Tensor &invProjectionMatrices,
                           const torch::Tensor &camToWorldMatrices) {
     const c10::cuda::CUDAGuard device_guard(depthImages.device());
-
-    // Empty weights mean "every pixel counts", matching integrateTSDFKernel's convention.
-    const bool hasWeights = weightImages.size(0) > 0;
 
     const int64_t batchSize      = depthImages.size(0);
     const int64_t imageHeight    = depthImages.size(1);
@@ -369,11 +355,9 @@ unprojectDepthMapToPoints(const torch::Tensor &depthImages,
             unprojectDepthmapKernel<<<numBlocks, DEFAULT_BLOCK_DIM, sharedSize, stream>>>(
                 imageWidth,
                 imageHeight,
-                hasWeights,
                 invProjectionMatrices.packed_accessor64<scalar_t, 3, torch::RestrictPtrTraits>(),
                 camToWorldMatrices.packed_accessor64<scalar_t, 3, torch::RestrictPtrTraits>(),
                 depthImages.packed_accessor64<scalar_t, 3, torch::RestrictPtrTraits>(),
-                weightImages.packed_accessor64<scalar_t, 3, torch::RestrictPtrTraits>(),
                 outUnprojectedPoints.packed_accessor64<scalar_t, 3, torch::RestrictPtrTraits>());
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }),
@@ -386,11 +370,11 @@ unprojectDepthMapToPoints(const torch::Tensor &depthImages,
 c10::intrusive_ptr<GridBatchData>
 buildPointGrid(const double truncationMargin,
                const torch::Tensor &unprojectedPoints,
+               const torch::Tensor &weightImages,
                const GridBatchData &grid) {
+    const int64_t batchSize = unprojectedPoints.size(0);
     std::vector<int64_t> numPadVoxels;
-    std::vector<torch::Tensor> jaggedPointsList;
-    for (auto i = 0; i < unprojectedPoints.size(0); ++i) {
-        jaggedPointsList.push_back(unprojectedPoints[i]);
+    for (auto i = 0; i < batchSize; ++i) {
         const auto minVoxLengthI = grid.voxelSizeAt(i).min();
         const auto numPadVoxelsI = static_cast<int32_t>(ceil(truncationMargin / minVoxLengthI));
         TORCH_CHECK(numPadVoxelsI > 0,
@@ -409,7 +393,35 @@ buildPointGrid(const double truncationMargin,
                     ". Use a larger voxel size or a smaller truncation margin.");
         numPadVoxels.push_back(numPadVoxelsI);
     }
-    const JaggedTensor jaggedPoints(jaggedPointsList);
+
+    // Empty weights mean every pixel counts, matching integrateTSDFKernel's convention.
+    const JaggedTensor jaggedPoints = [&]() {
+        if (weightImages.size(0) == 0) {
+            std::vector<torch::Tensor> jaggedPointsList;
+            for (auto i = 0; i < batchSize; ++i) {
+                jaggedPointsList.push_back(unprojectedPoints[i]);
+            }
+            return JaggedTensor(jaggedPointsList);
+        }
+
+        // Only the pixels integrateTSDFKernel can integrate (it skips weight <= 0) may size the
+        // grid. The depth at a zero-weight pixel is untrusted by construction, so unprojecting it
+        // could grow the allocation without bound around a sample that is never integrated.
+        // The points are removed, not moved, so they add no voxels at all. Reading back the number
+        // kept is this step's one device sync.
+        const torch::Tensor keep    = weightImages.reshape({batchSize, -1}).le(0).logical_not();
+        const torch::Tensor counts  = keep.sum(1);
+        const int64_t numKept       = counts.sum().item<int64_t>();
+        const torch::Tensor keptIdx = at::nonzero_static(keep.reshape({-1}), numKept).reshape({-1});
+        const torch::Tensor keptPoints =
+            unprojectedPoints.reshape({-1, 3}).index_select(0, keptIdx);
+        const torch::Tensor offsets =
+            torch::cat({torch::zeros({1}, counts.options()), counts.cumsum(0)})
+                .to(JOffsetsScalarType);
+        const torch::Tensor listIds = torch::empty({0, 1}, counts.options().dtype(JLIdxScalarType));
+        return JaggedTensor::from_data_offsets_and_list_ids_unsafe(
+            keptPoints, offsets, listIds, batchSize);
+    }();
 
     std::vector<nanovdb::Vec3d> voxelSizes;
     std::vector<nanovdb::Vec3d> origins;
@@ -845,8 +857,8 @@ integrateTSDFImpl(const c10::intrusive_ptr<GridBatchData> grid,
     const torch::Tensor squeezedDepthImages =
         depthImages.dim() == 4 ? depthImages.squeeze(-1) : depthImages;
 
-    // Same squeeze for the optional per-pixel fusion weights. These bound the unprojection in
-    // step 1 as well as the integration in step 3, so they have to be resolved up front.
+    // Same squeeze for the optional per-pixel fusion weights. These bound the point grid in step 2
+    // as well as the integration in step 3, so they have to be resolved up front.
     const auto weightImagesValue = weightImages.has_value()
                                        ? weightImages.value()
                                        : torch::empty({0, 0, 0}, squeezedDepthImages.options());
@@ -859,15 +871,14 @@ integrateTSDFImpl(const c10::intrusive_ptr<GridBatchData> grid,
     const auto [projectionMats, invProjectionMats, camToWorldMats, worldToCamMats] =
         getCameraMatrices(projectionMatrices, camToWorldMatrices);
 
-    // Step 1: Unproject the depth maps to 3D pointsauto
-    const torch::Tensor unprojectedPoints = unprojectDepthMapToPoints(squeezedDepthImages,
-                                                                      weightImagesSqueezed,
-                                                                      projectionMats,
-                                                                      invProjectionMats,
-                                                                      camToWorldMats);
+    // Step 1: Unproject the depth maps to 3D points
+    const torch::Tensor unprojectedPoints = unprojectDepthMapToPoints(
+        squeezedDepthImages, projectionMats, invProjectionMats, camToWorldMats);
 
-    // Step 2: Build union grid grid from unprojected points and merge into with the old grid
-    const auto pointGrid = buildPointGrid(truncationMargin, unprojectedPoints, *grid);
+    // Step 2: Build union grid from the unprojected points that fusion can use (weight > 0)
+    // and merge it with the old grid
+    const auto pointGrid =
+        buildPointGrid(truncationMargin, unprojectedPoints, weightImagesSqueezed, *grid);
     const auto unionGrid = ops::mergeGrids(*pointGrid, *grid);
 
     // Features are optional. If you don't pass them in, we will use placeholder values which are
