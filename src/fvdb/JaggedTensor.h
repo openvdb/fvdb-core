@@ -9,7 +9,10 @@
 
 #include <dispatch/dispatch/macros.h>
 
+#include <memory>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace fvdb {
 
@@ -182,40 +185,21 @@ class JaggedTensor : public torch::CustomClassHolder {
     torch::Tensor mListIdx;  // LoL indexing of tensor with shape [num_tensors, ldim]
     int64_t mNumOuterLists;  // Number of outer lists in this JaggedTensor
 
-    // Store the number of elements in each tensor in the jagged tensor
-    // Computing this requires a GPU -> CPU copy so we cache it. Constructors that already hold the
-    // sizes on the host fill it with set1 / set2 so that reading lshape costs no copy.
-    struct {
-        std::vector<int64_t> mLShape1;
-        std::vector<std::vector<int64_t>> mLShape2;
-        std::vector<std::vector<std::vector<int64_t>>> mLShape3;
-        bool mDirty = true;
-        void
-        markDirty() {
-            mDirty = true;
-        }
-        void
-        clear() {
-            mLShape1.clear();
-            mLShape2.clear();
-            mLShape3.clear();
-            mDirty = true;
-        }
-        void
-        set1(std::vector<int64_t> lsizes) {
-            clear();
-            mLShape1 = std::move(lsizes);
-            mDirty   = false;
-        }
-        void
-        set2(std::vector<std::vector<int64_t>> lsizes) {
-            clear();
-            mLShape2 = std::move(lsizes);
-            mDirty   = false;
-        }
-    } mLShapeCache;
+    // The size of each tensor: lsizes1 for ldim 1, lsizes2 for ldim 2. Computing it from the
+    // offsets copies them to the host, so it is computed at most once per object. Constructors and
+    // from_data_offsets_list_ids_and_lsizes_unsafe that already hold the sizes on the host store
+    // them with setLShape1 / setLShape2 instead. The sizes never change once stored, so jagged_like
+    // and device or dtype moves, whose offsets hold the same values, share them by pointer.
+    // Anything that builds new offsets starts with no sizes.
+    struct LShape {
+        std::vector<int64_t> lsizes1;
+        std::vector<std::vector<int64_t>> lsizes2;
+    };
+    mutable std::shared_ptr<const LShape> mLShape;
 
-    void recompute_lsizes_if_dirty();
+    const LShape &cachedLShape() const;
+    void setLShape1(std::vector<int64_t> lsizes);
+    void setLShape2(std::vector<std::vector<int64_t>> lsizes);
 
     void binary_op_check(const JaggedTensor &other) const;
 
@@ -254,7 +238,8 @@ class JaggedTensor : public torch::CustomClassHolder {
     /// @param data The data tensor
     /// @param offsets The offsets, with lsizes.size() + 1 entries
     /// @param list_ids The ldim 1 list ids (shape [0, 1] or [num_tensors, 1])
-    /// @param lsizes The size of each tensor. They must match offsets; only their count is checked.
+    /// @param lsizes The size of each tensor. They must match offsets. Their count, signs and sum
+    ///        are checked on the host; their values against offsets are not, as that would sync.
     static JaggedTensor from_data_offsets_list_ids_and_lsizes_unsafe(torch::Tensor data,
                                                                      torch::Tensor offsets,
                                                                      torch::Tensor list_ids,
