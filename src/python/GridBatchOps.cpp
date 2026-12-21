@@ -15,6 +15,7 @@
 #include <fvdb/detail/ops/SampleBezierWithGrad.h>
 #include <fvdb/detail/ops/SampleBezierWithGradBackward.h>
 #include <fvdb/detail/ops/SampleNearest.h>
+#include <fvdb/detail/ops/SamplePointsGrad.h>
 #include <fvdb/detail/ops/SampleTrilinear.h>
 #include <fvdb/detail/ops/SampleTrilinearWithGrad.h>
 #include <fvdb/detail/ops/SampleTrilinearWithGradBackward.h>
@@ -200,6 +201,21 @@ bind_grid_batch_ops(py::module &m) {
           py::arg("grad_out_features"),
           py::arg("grad_out_grad_features"),
           py::arg("data"));
+
+    // Interpolation: gradient with respect to the points (sample and splat backward)
+    m.def("sample_trilinear_points_grad",
+          &ops::sampleTrilinearPointsGrad,
+          py::arg("grid"),
+          py::arg("points"),
+          py::arg("data"),
+          py::arg("point_weights"));
+
+    m.def("sample_bezier_points_grad",
+          &ops::sampleBezierPointsGrad,
+          py::arg("grid"),
+          py::arg("points"),
+          py::arg("data"),
+          py::arg("point_weights"));
 
     // -----------------------------------------------------------------------
     // Transforms

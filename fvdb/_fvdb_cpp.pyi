@@ -836,6 +836,20 @@ def sample_bezier_with_grad_bwd(
     data: torch.Tensor,
 ) -> torch.Tensor: ...
 
+# Interpolation: gradient with respect to the points (sample and splat backward)
+def sample_trilinear_points_grad(
+    grid: GridBatchData,
+    points: JaggedTensor,
+    data: torch.Tensor,
+    point_weights: torch.Tensor,
+) -> torch.Tensor: ...
+def sample_bezier_points_grad(
+    grid: GridBatchData,
+    points: JaggedTensor,
+    data: torch.Tensor,
+    point_weights: torch.Tensor,
+) -> torch.Tensor: ...
+
 # Transforms
 def voxel_to_world(
     grid: GridBatchData,

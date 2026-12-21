@@ -125,6 +125,9 @@ splatBezier(const GridBatchData &batchHdl,
     batchHdl.checkDevice(points);
     batchHdl.checkDevice(pointsData);
     points.check_valid();
+    // Kernels index grids by the point's tensor index (jidx); keep it inside the batch.
+    TORCH_CHECK_VALUE(points.num_tensors() <= batchHdl.batchSize(),
+                      "points have more tensors than the grid batch has grids");
     TORCH_CHECK_TYPE(points.is_floating_point(), "points must have a floating point type");
     TORCH_CHECK_TYPE(points.dtype() == pointsData.dtype(), "all tensors must have the same type");
     TORCH_CHECK_VALUE(points.rdim() == 2,

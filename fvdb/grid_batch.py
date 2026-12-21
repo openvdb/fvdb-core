@@ -1418,7 +1418,7 @@ class GridBatch:
     def sample_bezier(self, points: JaggedTensor, voxel_data: JaggedTensor) -> JaggedTensor:
         """Sample voxel data at world-space points using Bezier interpolation on this grid batch.
 
-        Supports backpropagation.
+        Supports backpropagation w.r.t. both ``voxel_data`` and ``points`` (first derivatives only).
 
         Args:
             points (JaggedTensor): World-space sample points. Shape: ``(batch_size, num_points_for_grid_b, 3)``.
@@ -1438,7 +1438,7 @@ class GridBatch:
     ) -> tuple[JaggedTensor, JaggedTensor]:
         """Sample voxel data and spatial gradients at world-space points using Bezier interpolation on this grid batch.
 
-        Supports backpropagation.
+        Supports backpropagation w.r.t. ``voxel_data`` (not ``points``).
 
         Args:
             points (JaggedTensor): World-space sample points. Shape: ``(batch_size, num_points_for_grid_b, 3)``.
@@ -1460,7 +1460,7 @@ class GridBatch:
         For each query point the 8 nearest voxel centers are checked and the value of the closest active one is returned.
         Points where none of the 8 surrounding voxel centers are active return zero, matching :meth:`sample_trilinear` boundary behaviour.
 
-        Supports backpropagation w.r.t. ``voxel_data``.
+        Supports backpropagation w.r.t. ``voxel_data``; ``points`` get no gradient.
 
         Args:
             points (JaggedTensor): World-space sample points. Shape: ``(batch_size, num_points_for_grid_b, 3)``.
@@ -1478,7 +1478,7 @@ class GridBatch:
     def sample_trilinear(self, points: JaggedTensor, voxel_data: JaggedTensor) -> JaggedTensor:
         """Sample voxel data at world-space points using trilinear interpolation on this grid batch.
 
-        Supports backpropagation.
+        Supports backpropagation w.r.t. both ``voxel_data`` and ``points`` (first derivatives only).
 
         Args:
             points (JaggedTensor): World-space sample points. Shape: ``(batch_size, num_points_for_grid_b, 3)``.
@@ -1498,7 +1498,7 @@ class GridBatch:
     ) -> tuple[JaggedTensor, JaggedTensor]:
         """Sample voxel data and spatial gradients at world-space points using trilinear interpolation on this grid batch.
 
-        Supports backpropagation.
+        Supports backpropagation w.r.t. ``voxel_data`` (not ``points``).
 
         Args:
             points (JaggedTensor): World-space sample points. Shape: ``(batch_size, num_points_for_grid_b, 3)``.
@@ -1541,7 +1541,7 @@ class GridBatch:
     def splat_bezier(self, points: JaggedTensor, points_data: JaggedTensor) -> JaggedTensor:
         """Splat point data onto voxels of this grid batch using Bezier interpolation weights.
 
-        Supports backpropagation.
+        Supports backpropagation w.r.t. both ``points_data`` and ``points`` (first derivatives only).
 
         Args:
             points (JaggedTensor): World-space point positions. Shape: ``(batch_size, num_points_for_grid_b, 3)``.
@@ -1559,7 +1559,7 @@ class GridBatch:
     def splat_trilinear(self, points: JaggedTensor, points_data: JaggedTensor) -> JaggedTensor:
         """Splat point data onto voxels of this grid batch using trilinear interpolation weights.
 
-        Supports backpropagation.
+        Supports backpropagation w.r.t. both ``points_data`` and ``points`` (first derivatives only).
 
         Args:
             points (JaggedTensor): World-space point positions. Shape: ``(batch_size, num_points_for_grid_b, 3)``.
