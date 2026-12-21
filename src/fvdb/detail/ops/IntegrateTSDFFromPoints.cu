@@ -67,8 +67,8 @@ constexpr uint64_t VOXELS_PER_LEAF = nanovdb::NanoTree<GridT>::LeafNodeType::NUM
 // weights, features) into the outputs if the voxel already exists there,
 // otherwise write zero. Values are copied in their own dtype, so voxels no
 // ray touches come out bit-identical to the input (the same carry-forward
-// the depth integrator does), and `dirty_mask_from_sidecars` sees them as
-// unchanged.
+// the depth integrator does), and a dirty mask built by comparing old and
+// new weights sees them as unchanged.
 //
 // One fused pass writes every output. Doing this instead with ops::inject
 // (zero-fill, then one leaf-mask copy per sidecar) measured slower end to

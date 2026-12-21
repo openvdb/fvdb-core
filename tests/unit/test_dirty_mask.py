@@ -1,21 +1,15 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
 """
-Unit tests for :func:`fvdb.functional.dirty_mask_from_sidecars_single`
-and the ``dirty_mask`` argument on :meth:`fvdb.Grid.compute_esdf_incremental`.
+Unit tests for the ``dirty_mask`` argument on :meth:`fvdb.Grid.compute_esdf_incremental`.
 
 Dirty-region ESDF updates take the dirty region as an ordinary torch
-tensor (the dirty mask). These tests pin the invariants that make that
+tensor (the dirty mask), which callers build from public grid ops (see
+``_dirty_mask`` below). These tests pin the invariants that make that
 composition work.
 
 Coverage:
 
-* ``dirty_mask_from_sidecars`` correctness:
-  - Flags voxels whose sidecar value differs.
-  - Flags voxels absent from old grid as dirty.
-  - Does NOT flag voxels present in both grids with identical values.
-  - Multi-channel sidecars reduce via "any channel differs".
-  - Empty old grid -> everything dirty.
 * ``compute_esdf_incremental(dirty_mask=all_false)`` keeps the previous
   values when the parameters match, and still applies a new
   ``max_distance``.
@@ -49,85 +43,32 @@ def _sphere_tsdf(vs=0.05, dims=20, ijk_min=-10, radius=0.35, trunc=0.15, device=
     return g, tsdf, weights
 
 
-# ---------------------------------------------------------------------------
-#  dirty_mask_from_sidecars: correctness
-# ---------------------------------------------------------------------------
+def _dirty_mask(new_grid, new_sidecar, old_grid, old_sidecar):
+    """Voxels of ``new_grid`` that are new or whose sidecar value changed since ``old_grid``.
+
+    This is the recipe the ``compute_esdf_incremental`` docs give: carry the old values onto the
+    new grid with NaN where there is no old voxel, then compare. NaN never compares equal, so new
+    voxels come out dirty.
+    """
+    carried = new_grid.inject_from(old_grid, old_sidecar, default_value=float("nan"))
+    dirty = carried != new_sidecar
+    return dirty.reshape(dirty.shape[0], -1).any(dim=1)
 
 
 @pytest.mark.parametrize("device", [_CUDA, "cpu"])
-def test_dirty_mask_flags_new_and_changed(device):
-    """Classic three-voxel case: one unchanged, one value-changed,
-    one new."""
-    old_ijk = torch.tensor([[0, 0, 0], [1, 0, 0]], dtype=torch.int32)
-    new_ijk = torch.tensor([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=torch.int32)
-    old_grid = fvdb.Grid.from_ijk(old_ijk, voxel_size=0.1, origin=[0, 0, 0]).to(device)
-    new_grid = fvdb.Grid.from_ijk(new_ijk, voxel_size=0.1, origin=[0, 0, 0]).to(device)
+def test_dirty_mask_recipe_flags_new_and_changed(device):
+    """The documented recipe marks exactly the new and the changed voxels."""
+    old = fvdb.Grid.from_ijk(torch.tensor([[0, 0, 0], [1, 0, 0], [2, 0, 0]], device=device), voxel_size=0.1)
+    new = fvdb.Grid.from_ijk(torch.tensor([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], device=device), voxel_size=0.1)
+    old_w = torch.tensor([1.0, 2.0, 3.0], device=device)
+    new_w = new.inject_from(old, old_w, default_value=5.0)
+    new_w[new.ijk_to_index(torch.tensor([[1, 0, 0]], device=device))] = 7.0
+    dirty = _dirty_mask(new, new_w, old, old_w)
+    assert sorted(new.ijk[dirty].tolist()) == [[1, 0, 0], [3, 0, 0]]
 
-    old_sc = torch.tensor([1.0, 2.0], device=device)
-    new_sc = torch.tensor([1.0, 5.0, 7.0], device=device)
-
-    dirty = fvdb.functional.dirty_mask_from_sidecars_single(
-        new_grid,
-        new_sc,
-        old_grid,
-        old_sc,
-    )
-    assert dirty.dtype == torch.bool
-    assert dirty.shape == (3,)
-    assert dirty.cpu().tolist() == [False, True, True]
-
-
-@pytest.mark.parametrize("device", [_CUDA, "cpu"])
-def test_dirty_mask_all_unchanged_is_all_false(device):
-    """Two identical grids + identical sidecars -> no voxels dirty."""
-    g, tsdf, _ = _sphere_tsdf(device=device)
-    dirty = fvdb.functional.dirty_mask_from_sidecars_single(
-        g,
-        tsdf,
-        g,
-        tsdf,
-    )
-    assert not dirty.any().item()
-
-
-@pytest.mark.parametrize("device", [_CUDA, "cpu"])
-def test_dirty_mask_empty_old_is_all_true(device):
-    """Old grid has zero voxels -> every voxel in new grid is "new" ->
-    every entry dirty. Exercises the fast-path in the C++ helper."""
-    empty = fvdb.Grid.from_zero_voxels(
-        voxel_size=0.1,
-        origin=[0, 0, 0],
-        device=device,
-    )
-    empty_sc = torch.zeros(0, device=device, dtype=torch.float32)
-    g, tsdf, _ = _sphere_tsdf(device=device)
-    dirty = fvdb.functional.dirty_mask_from_sidecars_single(
-        g,
-        tsdf,
-        empty,
-        empty_sc,
-    )
-    assert dirty.shape == (g.num_voxels,)
-    assert dirty.all().item()
-
-
-@pytest.mark.parametrize("device", [_CUDA, "cpu"])
-def test_dirty_mask_multichannel_any_differs(device):
-    """Multi-channel sidecars: voxel is dirty iff ANY channel differs."""
-    ijk = torch.tensor([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=torch.int32)
-    grid = fvdb.Grid.from_ijk(ijk, voxel_size=0.1, origin=[0, 0, 0]).to(device)
-
-    old_sc = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], device=device)
-    # Voxel 0: identical. Voxel 1: one channel changed. Voxel 2: all changed.
-    new_sc = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 99.0], [70.0, 80.0, 90.0]], device=device)
-    dirty = fvdb.functional.dirty_mask_from_sidecars_single(
-        grid,
-        new_sc,
-        grid,
-        old_sc,
-    )
-    assert dirty.shape == (3,)
-    assert dirty.cpu().tolist() == [False, True, True]
+    # With no previous grid every voxel is new, so every voxel is dirty.
+    empty = fvdb.Grid.from_zero_voxels(device, voxel_size=0.1)
+    assert _dirty_mask(new, new_w, empty, torch.zeros(0, device=device)).all()
 
 
 # ---------------------------------------------------------------------------
@@ -335,12 +276,7 @@ def test_full_pipeline_dirty_mask_workflow(device):
     # voxels that were touched in frame 0 are touched again -- so
     # "dirty" here means "values changed". Some voxels *will* be
     # dirty because weights grow monotonically with each observation.
-    dirty = fvdb.functional.dirty_mask_from_sidecars_single(
-        g1,
-        w2,
-        g0,
-        w1,
-    )
+    dirty = _dirty_mask(g1, w2, g0, w1)
     # Apply the dirty mask to incremental ESDF.
     esdf_grid2, esdf2 = g1.compute_esdf_incremental(
         tsdf2,

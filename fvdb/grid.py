@@ -781,113 +781,6 @@ class Grid:
 
         return functional.merged_grid_single(self, other)
 
-    def decay_and_prune(
-        self,
-        sidecar: torch.Tensor,
-        decay_factor: float,
-        prune_threshold: float = 0.0,
-        extra_sidecars: "list[torch.Tensor] | tuple[torch.Tensor, ...]" = (),
-    ) -> "tuple[Grid, torch.Tensor, list[torch.Tensor]]":
-        """Multiplicatively decay a per-voxel sidecar and (optionally)
-        prune voxels whose decayed magnitude falls below a threshold.
-
-        Dynamic-scene support pattern mirroring nvblox's
-        ``Mapper.decay()`` + block-level deallocation, but expressed
-        entirely in terms of fvdb primitives:
-
-        1. ``sidecar_new = sidecar * decay_factor``  (pure torch op)
-        2. ``keep = |sidecar_new| > prune_threshold``  (pure torch op)
-        3. ``new_grid = self.pruned_grid(keep)``  (existing fvdb primitive)
-        4. ``sidecar_out = sidecar_new[keep]``; similar for extras.
-
-        Each sidecar (``tsdf``, ``weights``, ``features``,
-        ``log_odds``, ...) is a separate torch tensor aligned to the
-        sparse grid, so decaying one field leaves the others untouched.
-
-        Common use cases (all 1-3 lines of Python):
-
-        .. code-block:: python
-
-            # Decay TSDF weights only, leaving tsdf + features alone.
-            # (Color / features decay independently by multiplying them.)
-            g2, w2, [tsdf2, feat2] = grid.decay_and_prune(
-                weights, decay_factor=0.95, prune_threshold=0.01,
-                extra_sidecars=[tsdf, features],
-            )
-
-            # Decay occupancy log-odds toward unknown (p=0.5).
-            g2, lo2, _ = grid.decay_and_prune(
-                log_odds, decay_factor=0.9, prune_threshold=0.1,
-            )
-
-            # Decay without prune (no topology change).
-            # Just use: weights *= decay_factor -- this helper is
-            # unnecessary for that case.
-
-        Args:
-            sidecar (torch.Tensor): ``[num_voxels]`` or
-                ``[num_voxels, ...]`` per-voxel sidecar tensor to
-                decay. The decayed magnitude drives the prune mask.
-                For multi-channel sidecars, the per-voxel magnitude
-                is the L2 norm over all of the voxel's channels; a
-                sidecar with zero channels is rejected.
-            decay_factor (float): Multiplicative scaling applied to
-                ``sidecar``. Typical: ``0.95`` (gentle decay) to
-                ``0.5`` (aggressive). ``1.0`` is no-op.
-            prune_threshold (float): Voxels whose decayed magnitude
-                is ``<= prune_threshold`` are dropped from the grid.
-                Default ``0.0`` means "never prune" (no topology
-                change; returns ``self`` as ``new_grid``).
-            extra_sidecars (list[torch.Tensor]): Additional per-
-                voxel sidecars to prune in-sync with the grid's
-                topology change. Each must have ``shape[0] ==
-                num_voxels``.
-
-        Returns:
-            new_grid (Grid): Pruned grid (equals ``self`` if
-                no voxels were pruned).
-            new_sidecar (torch.Tensor): Decayed + pruned sidecar.
-            new_extras (list[torch.Tensor]): Each ``extra_sidecars[i]``
-                pruned with the same mask.
-        """
-        if sidecar.dim() == 0 or sidecar.shape[0] != self.num_voxels:
-            raise ValueError(
-                f"sidecar must have shape [num_voxels, ...] with num_voxels={self.num_voxels}, "
-                f"got {tuple(sidecar.shape)}"
-            )
-        if sidecar.dim() > 1 and sidecar[0].numel() == 0:
-            raise ValueError(f"sidecar has no channels (shape {tuple(sidecar.shape)}), so it has no magnitude")
-        for i, extra in enumerate(extra_sidecars):
-            if extra.dim() == 0 or extra.shape[0] != self.num_voxels:
-                raise ValueError(
-                    f"extra_sidecars[{i}] must have shape [num_voxels, ...] with "
-                    f"num_voxels={self.num_voxels}, got {tuple(extra.shape)}"
-                )
-
-        decayed = sidecar * decay_factor
-
-        # Magnitude for pruning: elementwise abs for 1-D sidecars, otherwise
-        # the L2 norm over all of a voxel's trailing elements.
-        if decayed.dim() == 1:
-            magnitude = decayed.abs()
-        else:
-            magnitude = decayed.reshape(decayed.shape[0], -1).norm(dim=1)
-
-        if prune_threshold <= 0.0:
-            return self, decayed, list(extra_sidecars)
-
-        keep_mask = magnitude > prune_threshold
-
-        if keep_mask.all().item():
-            # Nothing to prune -- return topology unchanged, saving a
-            # pruneGrid call and the associated inject.
-            return self, decayed, list(extra_sidecars)
-
-        new_grid = self.pruned_grid(keep_mask)
-        new_sidecar = decayed[keep_mask]
-        new_extras = [t[keep_mask] for t in extra_sidecars]
-        return new_grid, new_sidecar, new_extras
-
     def pruned_grid(self, mask: torch.Tensor) -> Grid:
         """Return a pruned :class:`Grid` keeping only voxels where ``mask`` is ``True``.
 
@@ -1666,10 +1559,13 @@ class Grid:
         effect. To skip the call entirely, check ``dirty_mask.any()``
         yourself.
 
-        Build the mask with
-        :func:`fvdb.functional.dirty_mask_from_sidecars_single`
-        (pass ``(new_grid, new_weights, old_grid, old_weights)``) or
-        author any user-level predicate -- it's just a bool tensor.
+        The mask is an ordinary bool tensor. To mark the voxels that are
+        new or whose weight changed since the previous integration:
+
+        .. code-block:: python
+
+            old_on_new = new_grid.inject_from(old_grid, old_weights, default_value=float("nan"))
+            dirty_mask = old_on_new != new_weights  # NaN never compares equal, so new voxels are dirty
 
         Args:
             tsdf (torch.Tensor): ``[num_voxels]`` current TSDF values.

@@ -51,7 +51,6 @@
 
 // Meshing / TSDF
 #include <fvdb/detail/ops/ComputeESDF.h>
-#include <fvdb/detail/ops/DirtyMaskFromSidecars.h>
 #include <fvdb/detail/ops/DualContour.h>
 #include <fvdb/detail/ops/IntegrateOccupancyFromPoints.h>
 #include <fvdb/detail/ops/IntegrateTSDF.h>
@@ -635,13 +634,6 @@ bind_grid_batch_ops(py::module &m) {
           py::arg("prune_unreached"),
           py::arg("use_vbm"),
           py::arg("dirty_mask"));
-
-    m.def("dirty_mask_from_sidecars",
-          &ops::dirtyMaskFromSidecars,
-          py::arg("new_grid"),
-          py::arg("new_sidecar"),
-          py::arg("old_grid"),
-          py::arg("old_sidecar"));
 
     // -----------------------------------------------------------------------
     // Topology / misc

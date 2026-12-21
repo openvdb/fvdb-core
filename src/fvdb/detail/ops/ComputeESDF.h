@@ -136,9 +136,9 @@ computeESDF(const GridBatchData &gridBatch,
 /// `dirtyMask[v] == true` seed the wavefront. This exposes nvblox-
 /// style "dirty-region update" cost scaling (proportional to the
 /// number of changed voxels, not the full grid) without any
-/// library-internal block-dirty state. Combine with
-/// `ops::dirtyMaskFromSidecars(newGrid, newWeights, oldGrid,
-/// oldWeights)` to derive the mask from a TSDF integration pair.
+/// library-internal block-dirty state. Callers derive the mask from a
+/// TSDF integration pair themselves, e.g. by injecting the old weights
+/// onto the new grid and comparing.
 std::tuple<c10::intrusive_ptr<GridBatchData>, torch::Tensor>
 computeESDFIncremental(const GridBatchData &gridBatch,
                        const torch::Tensor &tsdf,

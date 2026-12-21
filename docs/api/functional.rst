@@ -172,7 +172,6 @@ Grid Topology
 .. autofunction:: dual_grid_single
 .. autofunction:: dilated_grid_batch
 .. autofunction:: dilated_grid_single
-.. autofunction:: dirty_mask_from_sidecars_single
 .. autofunction:: merged_grid_batch
 .. autofunction:: merged_grid_single
 .. autofunction:: pruned_grid_batch

@@ -126,7 +126,6 @@ set(FVDB_CU_FILES
     fvdb/detail/ops/BuildPointTruncationShell.cu
     fvdb/detail/ops/PersistentTSDFState.cu
     fvdb/detail/ops/ComputeESDF.cu
-    fvdb/detail/ops/DirtyMaskFromSidecars.cu
     fvdb/detail/ops/jagged/JaggedSort.cu
     fvdb/detail/ops/JaggedStructureCheck.cu
     fvdb/detail/ops/JaggedTensorIndex.cu

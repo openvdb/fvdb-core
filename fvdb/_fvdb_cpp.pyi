@@ -1128,12 +1128,6 @@ def compute_esdf_incremental(
     use_vbm: bool,
     dirty_mask: torch.Tensor,
 ) -> tuple[GridBatchData, torch.Tensor]: ...
-def dirty_mask_from_sidecars(
-    new_grid: GridBatchData,
-    new_sidecar: torch.Tensor,
-    old_grid: GridBatchData,
-    old_sidecar: torch.Tensor,
-) -> torch.Tensor: ...
 
 class PersistentTSDFState:
     def __init__(

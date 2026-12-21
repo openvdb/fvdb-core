@@ -906,10 +906,10 @@ def compute_esdf_incremental_single(
             An all-false mask still runs the update, so a changed
             ``max_distance`` or ``prune_unreached`` takes effect. To skip
             the call entirely, check ``dirty_mask.any()`` yourself.
-            Produce the mask via
-            :func:`fvdb.functional.dirty_mask_from_sidecars_single`
-            (``(new_grid, new_weights, old_grid, old_weights)``) or
-            with any user-authored predicate. Default ``None`` =
+            Build it from public grid ops, for example
+            ``new_grid.inject_from(old_grid, old_weights, default_value=float("nan")) != new_weights``
+            marks voxels that are new or whose weight changed (see
+            :meth:`fvdb.Grid.compute_esdf_incremental`). Default ``None`` =
             full-recompute (original semantics).
 
     Returns:
