@@ -209,8 +209,10 @@ JaggedTensor::jidx_from_joffsets(torch::Tensor joffsets, int64_t num_elements) {
 JaggedTensor::JaggedTensor(torch::Tensor data)
     : mData(data), mBatchIdx(torch::empty(
                        {0}, torch::TensorOptions().dtype(JIdxScalarType).device(data.device()))) {
-    TORCH_CHECK_VALUE(data.dim() > 0,
-                      "assigned data must have shape [N, ...], but got data.dim() = 0");
+    // A 0-dim tensor is one element, as in the list constructors.
+    if (mData.dim() == 0) {
+        mData = mData.unsqueeze(0);
+    }
     mListIdx =
         torch::empty({0, 1}, torch::TensorOptions().dtype(JLIdxScalarType).device(data.device()));
     mOffsets       = joffsets_from_jidx_and_jdata(mBatchIdx, mData, 1);
@@ -426,6 +428,7 @@ JaggedTensor::JaggedTensor(const std::vector<int64_t> &lsizes, const torch::Tens
 
     JOffsetsType cumulativeElements = 0;
     for (size_t i = 0; i < lsizes.size(); ++i) {
+        TORCH_CHECK_VALUE(lsizes[i] >= 0, "List sizes must be non-negative, but got ", lsizes[i]);
         offsetsCPUAcc[i] = cumulativeElements;
         cumulativeElements += lsizes[i];
     }
@@ -485,6 +488,8 @@ JaggedTensor::JaggedTensor(const std::vector<std::vector<int64_t>> &lsizes,
             offsetsCPUAcc[tensorCount]    = cumulativeElements;
             listIdsCPUAcc[tensorCount][0] = i;
             listIdsCPUAcc[tensorCount][1] = j;
+            TORCH_CHECK_VALUE(
+                lsizes[i][j] >= 0, "List sizes must be non-negative, but got ", lsizes[i][j]);
             cumulativeElements += lsizes[i][j];
             tensorCount += 1;
         }
@@ -542,8 +547,9 @@ JaggedTensor::cachedLShape() const {
 
 void
 JaggedTensor::setLShape1(std::vector<int64_t> lsizes) {
-    // Every caller computes lsizes from the same sizes it builds mOffsets from, so a mismatch is a
-    // bug in fVDB. These checks read only host values and do not sync.
+    // Every caller either builds mOffsets from these sizes or has already checked their count and
+    // sum with TORCH_CHECK_VALUE, so a failure here is a bug in fVDB. These checks read only host
+    // values and do not sync.
     TORCH_INTERNAL_ASSERT(ldim() == 1, "setLShape1 on a JaggedTensor with ldim ", ldim());
     TORCH_INTERNAL_ASSERT(static_cast<int64_t>(lsizes.size()) == num_tensors() &&
                               num_tensors() == mNumOuterLists,

@@ -21,6 +21,9 @@ fVDB Version History
   the `from_ones`/`from_zeros`/`from_rand`/`from_randn`/`from_empty` constructors already know each tensor's size
   on the host and now hand it to the `lshape` cache. Reading `lshape` on their results, and on `jagged_like` copies
   of those, no longer copies the offsets back from the GPU (#914).
+- **JaggedTensor constructor checks** `JaggedTensor(t)` with a 0-dim `t` now holds one element, like `JaggedTensor([t])`,
+  instead of raising `IndexError`. `from_ones`/`from_zeros`/`from_rand`/`from_randn`/`from_empty` and `jreshape` raise
+  `ValueError` for negative list sizes, which they used to accept when the sizes still summed to the element count.
 
 ## Version 0.7.0 - December 2, 2026
 

@@ -3562,9 +3562,20 @@ class TestLShapeMatchesOffsets(unittest.TestCase):
             jt = view.jagged_like(torch.rand(view.total_voxels, device=device))
             self._assert_matches_offsets(jt, view.grid_count, view.num_voxels.tolist())
 
-    def test_zero_dim_tensor_raises_value_error(self):
+    def test_zero_dim_tensor_matches_list_form(self):
+        scalar = torch.tensor(3.0)
+        jt = fvdb.JaggedTensor(scalar)
+        self.assertEqual(jt.jdata.shape, fvdb.JaggedTensor([scalar]).jdata.shape)
+        self._assert_matches_offsets(jt, 1, [1])
+
+    @parameterized.expand(devices)
+    def test_negative_lsizes_raise_value_error(self, device):
+        if device == "cuda" and not torch.cuda.is_available():
+            self.skipTest("CUDA is required")
         with self.assertRaises(ValueError):
-            fvdb.JaggedTensor(torch.tensor(3.0))
+            fvdb.JaggedTensor.from_zeros([5, -2], device=device)
+        with self.assertRaises(ValueError):
+            fvdb.JaggedTensor.from_zeros([[5], [-2]], device=device)
 
 
 if __name__ == "__main__":
