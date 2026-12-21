@@ -3449,5 +3449,66 @@ class TestEmptyStructures(unittest.TestCase):
         self.assertEqual(c.jdata.tolist(), [0.0, 1.0, 2.0, 0.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0])
 
 
+class TestLShapeKnownOnHost(unittest.TestCase):
+    """Constructors that hold the list sizes on the host fill the lshape cache (issue #914), so
+    reading lshape, on the result or on a jagged_like of it, costs no device-to-host copy."""
+
+    def setUp(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is required")
+        self.device = torch.device("cuda")
+
+    def _assert_lshape_without_sync(self, jt, expected):
+        derived = jt.jagged_like(jt.jdata + 1)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            lshape = jt.lshape
+            derived_lshape = derived.jagged_like(derived.jdata).lshape
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        self.assertEqual(lshape, expected)
+        self.assertEqual(derived_lshape, expected)
+
+    def _rand(self, n):
+        return torch.rand(n, 3, device=self.device)
+
+    def test_single_tensor(self):
+        self._assert_lshape_without_sync(fvdb.JaggedTensor(self._rand(5)), [5])
+
+    def test_list_of_tensors(self):
+        self._assert_lshape_without_sync(fvdb.JaggedTensor([self._rand(4)]), [4])
+        self._assert_lshape_without_sync(fvdb.JaggedTensor([self._rand(4), self._rand(0), self._rand(2)]), [4, 0, 2])
+
+    def test_list_of_lists_of_tensors(self):
+        self._assert_lshape_without_sync(fvdb.JaggedTensor([[self._rand(3)]]), [[3]])
+        jt = fvdb.JaggedTensor([[self._rand(3), self._rand(1)], [], [self._rand(2)]])
+        self._assert_lshape_without_sync(jt, [[3, 1], [], [2]])
+
+    def test_lsizes(self):
+        self._assert_lshape_without_sync(fvdb.JaggedTensor.from_ones([6], [2], device=self.device), [6])
+        self._assert_lshape_without_sync(fvdb.JaggedTensor.from_zeros([2, 0, 5], [2], device=self.device), [2, 0, 5])
+        self._assert_lshape_without_sync(fvdb.JaggedTensor.from_ones([[6]], [2], device=self.device), [[6]])
+        jt = fvdb.JaggedTensor.from_rand([[2, 3], [], [1]], [2], device=self.device)
+        self._assert_lshape_without_sync(jt, [[2, 3], [], [1]])
+
+    def test_grid_jagged_like(self):
+        points = fvdb.JaggedTensor([torch.randn(n, 3, device=self.device) for n in (200, 50, 120)])
+        grid = fvdb.GridBatch.from_points(points, voxel_sizes=0.1)
+        feats = grid.jagged_like(torch.rand(grid.total_voxels, 8, device=self.device))
+        expected = torch.diff(feats.joffsets).tolist()
+        self.assertEqual(expected, grid.num_voxels.tolist())
+        self._assert_lshape_without_sync(feats, expected)
+
+        data = torch.rand(grid.total_voxels, device=self.device)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            lshape = grid.jagged_like(data).lshape
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        self.assertEqual(lshape, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

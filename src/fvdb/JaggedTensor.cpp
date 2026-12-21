@@ -213,6 +213,9 @@ JaggedTensor::JaggedTensor(torch::Tensor data)
         torch::empty({0, 1}, torch::TensorOptions().dtype(JLIdxScalarType).device(data.device()));
     mOffsets       = joffsets_from_jidx_and_jdata(mBatchIdx, mData, 1);
     mNumOuterLists = 1;
+    if (mData.dim() > 0) {
+        mLShapeCache.set1({mData.size(0)});
+    }
 }
 
 JaggedTensor::JaggedTensor(const std::vector<torch::Tensor> &tensors) {
@@ -226,6 +229,7 @@ JaggedTensor::JaggedTensor(const std::vector<torch::Tensor> &tensors) {
         mOffsets       = torch::zeros({1}, torch::TensorOptions().dtype(JOffsetsScalarType));
         mListIdx       = torch::empty({0, 1}, torch::TensorOptions().dtype(JLIdxScalarType));
         mNumOuterLists = 0;
+        mLShapeCache.set1({});
         return;
     }
 
@@ -250,6 +254,7 @@ JaggedTensor::JaggedTensor(const std::vector<torch::Tensor> &tensors) {
         mListIdx = torch::empty(
             {0, 1}, torch::TensorOptions().dtype(JLIdxScalarType).device(mData.device()));
         mNumOuterLists = 1;
+        mLShapeCache.set1({mData.size(0)});
         return;
     }
 
@@ -264,6 +269,8 @@ JaggedTensor::JaggedTensor(const std::vector<torch::Tensor> &tensors) {
     jIdxs.reserve(tensors.size());
     std::vector<torch::Tensor> tensorsReshaped; // Reshape 0D tensors to 1D
     tensorsReshaped.reserve(tensors.size());
+    std::vector<int64_t> lsizes;
+    lsizes.reserve(tensors.size());
     for (size_t i = 0; i < tensors.size(); ++i) {
         TORCH_CHECK_VALUE(tensors[i].device() == device, "All tensors must be on the same device");
         if (tensors[i].dim() == 0 && tensors[i].numel() == 1) {
@@ -276,6 +283,7 @@ JaggedTensor::JaggedTensor(const std::vector<torch::Tensor> &tensors) {
             (int)i,
             torch::TensorOptions().dtype(JIdxScalarType).device(tensorsReshaped[i].device())));
         elementCountsAcc[i + 1] = tensorsReshaped[i].size(0);
+        lsizes.push_back(tensorsReshaped[i].size(0));
     }
     mOffsets = mOffsets.to(tensors[0].device());
     torch::cumsum_out(mOffsets, mOffsets, 0);
@@ -283,6 +291,7 @@ JaggedTensor::JaggedTensor(const std::vector<torch::Tensor> &tensors) {
     mData     = torch::cat(tensorsReshaped, 0);
     mListIdx  = torch::empty({0, 1}, torch::TensorOptions().dtype(JLIdxScalarType).device(device));
     mNumOuterLists = tensors.size();
+    mLShapeCache.set1(std::move(lsizes));
 }
 
 JaggedTensor::JaggedTensor(const std::vector<std::vector<torch::Tensor>> &tensors) {
@@ -313,6 +322,7 @@ JaggedTensor::JaggedTensor(const std::vector<std::vector<torch::Tensor>> &tensor
         mListIdx =
             torch::empty({0, 2}, torch::TensorOptions().dtype(JLIdxScalarType).device(device));
         mNumOuterLists = tensors.size();
+        mLShapeCache.set2(std::vector<std::vector<int64_t>>(tensors.size()));
         return;
     }
 
@@ -333,6 +343,7 @@ JaggedTensor::JaggedTensor(const std::vector<std::vector<torch::Tensor>> &tensor
         mListIdx = torch::zeros(
             {1, 2}, torch::TensorOptions().dtype(JLIdxScalarType).device(mData.device()));
         mNumOuterLists = 1;
+        mLShapeCache.set2({{mData.size(0)}});
         return;
     }
 
@@ -348,9 +359,11 @@ JaggedTensor::JaggedTensor(const std::vector<std::vector<torch::Tensor>> &tensor
 
     std::vector<torch::Tensor> tensorsReshaped; // Reshape 0D tensors to 1D
     tensorsReshaped.reserve(totalTensors);
+    std::vector<std::vector<int64_t>> lsizes(tensors.size());
 
     int64_t tensorCount = 0;
     for (size_t i = 0; i < tensors.size(); ++i) {
+        lsizes[i].reserve(tensors[i].size());
         for (size_t j = 0; j < tensors[i].size(); j += 1) {
             listIndexesAcc[tensorCount][0] = i;
             listIndexesAcc[tensorCount][1] = j;
@@ -362,6 +375,7 @@ JaggedTensor::JaggedTensor(const std::vector<std::vector<torch::Tensor>> &tensor
                 tensorsReshaped.push_back(tij);
             }
             elementCountsAcc[tensorCount + 1] = tensorsReshaped[tensorCount].size(0);
+            lsizes[i].push_back(tensorsReshaped[tensorCount].size(0));
             tensorCount += 1;
         }
     }
@@ -372,6 +386,7 @@ JaggedTensor::JaggedTensor(const std::vector<std::vector<torch::Tensor>> &tensor
     mBatchIdx      = jidx_from_joffsets(mOffsets, mData.size(0));
     mListIdx       = listIndexes.to(device);
     mNumOuterLists = tensors.size();
+    mLShapeCache.set2(std::move(lsizes));
 }
 
 JaggedTensor::JaggedTensor(const std::vector<int64_t> &lsizes, const torch::Tensor data) {
@@ -396,6 +411,7 @@ JaggedTensor::JaggedTensor(const std::vector<int64_t> &lsizes, const torch::Tens
         }
         TORCH_CHECK(mData.dim() > 0,
                     "assigned data must have shape [N, ...], but got data.dim() = 0");
+        mLShapeCache.set1(lsizes);
         return;
     }
 
@@ -420,6 +436,7 @@ JaggedTensor::JaggedTensor(const std::vector<int64_t> &lsizes, const torch::Tens
     mOffsets  = offsetsCPU.to(data.device());
     mData     = data;
     mBatchIdx = jidx_from_joffsets(mOffsets, data.size(0));
+    mLShapeCache.set1(lsizes);
 }
 
 JaggedTensor::JaggedTensor(const std::vector<std::vector<int64_t>> &lsizes,
@@ -448,6 +465,7 @@ JaggedTensor::JaggedTensor(const std::vector<std::vector<int64_t>> &lsizes,
         mListIdx = torch::zeros(
             {1, 2}, torch::TensorOptions().dtype(JLIdxScalarType).device(mData.device()));
         mNumOuterLists = 1;
+        mLShapeCache.set2(lsizes);
         return;
     }
 
@@ -480,6 +498,7 @@ JaggedTensor::JaggedTensor(const std::vector<std::vector<int64_t>> &lsizes,
     mBatchIdx      = jidx_from_joffsets(mOffsets, data.size(0));
     mData          = data;
     mNumOuterLists = lsizes.size();
+    mLShapeCache.set2(lsizes);
 }
 
 void
@@ -728,6 +747,26 @@ JaggedTensor::from_data_offsets_and_list_ids_unsafe(torch::Tensor data,
                                                     int64_t num_outer_lists) {
     return from_jdata_joffsets_jidx_and_lidx_unsafe(
         data, offsets, jidx_from_joffsets(offsets, data.size(0)), list_ids, num_outer_lists);
+}
+
+JaggedTensor
+JaggedTensor::from_data_offsets_list_ids_and_lsizes_unsafe(torch::Tensor data,
+                                                           torch::Tensor offsets,
+                                                           torch::Tensor list_ids,
+                                                           std::vector<int64_t> lsizes) {
+    TORCH_CHECK_VALUE(list_ids.dim() == 2 && list_ids.size(1) == 1,
+                      "lsizes can only fill the lshape cache of an ldim 1 JaggedTensor");
+    TORCH_CHECK_VALUE(offsets.dim() == 1 &&
+                          offsets.size(0) == static_cast<int64_t>(lsizes.size()) + 1,
+                      "offsets must have one more entry than lsizes (",
+                      lsizes.size(),
+                      "), but got shape ",
+                      offsets.sizes());
+    const int64_t numOuterLists = static_cast<int64_t>(lsizes.size());
+    JaggedTensor ret =
+        from_data_offsets_and_list_ids_unsafe(data, offsets, list_ids, numOuterLists);
+    ret.mLShapeCache.set1(std::move(lsizes));
+    return ret;
 }
 
 JaggedTensor

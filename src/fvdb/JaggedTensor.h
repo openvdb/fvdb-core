@@ -183,7 +183,8 @@ class JaggedTensor : public torch::CustomClassHolder {
     int64_t mNumOuterLists;  // Number of outer lists in this JaggedTensor
 
     // Store the number of elements in each tensor in the jagged tensor
-    // Computing this requires a GPU -> CPU copy so we cache it
+    // Computing this requires a GPU -> CPU copy so we cache it. Constructors that already hold the
+    // sizes on the host fill it with set1 / set2 so that reading lshape costs no copy.
     struct {
         std::vector<int64_t> mLShape1;
         std::vector<std::vector<int64_t>> mLShape2;
@@ -199,6 +200,18 @@ class JaggedTensor : public torch::CustomClassHolder {
             mLShape2.clear();
             mLShape3.clear();
             mDirty = true;
+        }
+        void
+        set1(std::vector<int64_t> lsizes) {
+            clear();
+            mLShape1 = std::move(lsizes);
+            mDirty   = false;
+        }
+        void
+        set2(std::vector<std::vector<int64_t>> lsizes) {
+            clear();
+            mLShape2 = std::move(lsizes);
+            mDirty   = false;
         }
     } mLShapeCache;
 
@@ -234,6 +247,18 @@ class JaggedTensor : public torch::CustomClassHolder {
                                                               torch::Tensor offsets,
                                                               torch::Tensor list_ids,
                                                               int64_t num_outer_lists);
+
+    /// @brief Form of from_data_offsets_and_list_ids_unsafe for ldim 1 callers that already hold
+    ///        the size of each tensor on the host. The sizes fill the lshape cache, so reading
+    ///        lshape costs no device-to-host copy.
+    /// @param data The data tensor
+    /// @param offsets The offsets, with lsizes.size() + 1 entries
+    /// @param list_ids The ldim 1 list ids (shape [0, 1] or [num_tensors, 1])
+    /// @param lsizes The size of each tensor. They must match offsets; only their count is checked.
+    static JaggedTensor from_data_offsets_list_ids_and_lsizes_unsafe(torch::Tensor data,
+                                                                     torch::Tensor offsets,
+                                                                     torch::Tensor list_ids,
+                                                                     std::vector<int64_t> lsizes);
 
     /// @brief Unchecked form of from_data_indices_and_list_ids for internal callers whose structure
     ///        is correct by construction. It skips value validation and its device-to-host sync.

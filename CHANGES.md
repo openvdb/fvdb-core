@@ -17,6 +17,10 @@ fVDB Version History
   CUDA 12.6 through 13.4 headers compile the unpatched code.
 - **CCCL 3.6** CUDA sources include the specific CUB headers they use instead of `<cub/cub.cuh>`, which CCCL 3.6
   warns about and fVDB's `-Werror` turns into a build error.
+- **JaggedTensor `lshape` without a device sync** `GridBatch.jagged_like`, the `JaggedTensor` list constructors and
+  the `from_ones`/`from_zeros`/`from_rand`/`from_randn`/`from_empty` constructors already know each tensor's size
+  on the host and now hand it to the `lshape` cache. Reading `lshape` on their results, and on `jagged_like` copies
+  of those, no longer copies the offsets back from the GPU (#914).
 
 ## Version 0.7.0 - December 2, 2026
 

@@ -365,8 +365,19 @@ GridBatchData::jaggedTensor(const torch::Tensor &data) const {
     checkDevice(data);
     TORCH_CHECK(data.dim() >= 1, "Data have more than one dimensions");
     TORCH_CHECK(data.size(0) == totalVoxels(), "Data size mismatch");
-    return JaggedTensor::from_data_offsets_and_list_ids_unsafe(
-        data, voxelOffsets(), jlidx(), batchSize());
+    const torch::Tensor listIds = jlidx();
+    if (listIds.size(1) != 1) {
+        return JaggedTensor::from_data_offsets_and_list_ids_unsafe(
+            data, voxelOffsets(), listIds, batchSize());
+    }
+    // The voxel counts are on the host already, so hand them over as the lshape. Otherwise the
+    // first lshape read on the result (and on every jagged_like of it) copies the offsets back.
+    std::vector<int64_t> lsizes(batchSize());
+    for (int64_t bi = 0; bi < batchSize(); ++bi) {
+        lsizes[bi] = numVoxelsAt(bi);
+    }
+    return JaggedTensor::from_data_offsets_list_ids_and_lsizes_unsafe(
+        data, voxelOffsets(), listIds, std::move(lsizes));
 }
 
 torch::Tensor
