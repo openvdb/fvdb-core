@@ -5,8 +5,7 @@
 
 from __future__ import annotations
 
-import warnings
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -45,9 +44,42 @@ def _boundary_values(boundary_values: NumericMaxRank1 | None, grid_count: int) -
     return values
 
 
-def _warn_if_requires_grad(data: torch.Tensor) -> None:
-    if data.requires_grad:
-        warnings.warn("laplacian_smooth is not differentiable; the result has no gradient", stacklevel=3)
+class _LaplacianSmoothFn(torch.autograd.Function):
+    """Autograd wrapper for ``laplacian_smooth``.
+
+    Every pass is affine in the field: ``(1 - w) I + (w / 6) Adj`` over active face neighbours, plus a
+    constant for inactive faces. That constant is ``-/+b`` by the sign of the centre value with
+    boundary values (zero derivative almost everywhere), or the centre value itself without them (a
+    diagonal term). ``Adj`` is the symmetric active-face adjacency, and every pass of every mode is an
+    affine function of the same symmetric matrix, so the passes commute and the Jacobian is
+    symmetric. The backward is therefore the same smoothing applied to the gradient, with zero
+    boundary values when boundary values were given. It goes through this Function again, so double
+    backward works too.
+    """
+
+    @staticmethod
+    def forward(ctx, data, grid_data, field_impl, iterations, cpp_mode, boundary):
+        ctx.grid_data = grid_data
+        ctx.field_impl = field_impl
+        ctx.iterations = iterations
+        ctx.cpp_mode = cpp_mode
+        ctx.boundary_shape = boundary.shape if boundary is not None else None
+        return _fvdb_cpp.laplacian_smooth(grid_data, field_impl, iterations, cpp_mode, boundary).jdata
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
+        (grad_output,) = grad_outputs
+        if grad_output is None or not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None
+        grad_output = grad_output.contiguous()
+        # Inactive faces read a constant, so they contribute nothing to the adjoint: zero boundary values,
+        # on the host so the op validates them without a device synchronization.
+        zero_boundary = None if ctx.boundary_shape is None else torch.zeros(ctx.boundary_shape, dtype=torch.float64)
+        grad_impl = ctx.field_impl.jagged_like(grad_output)
+        grad = _LaplacianSmoothFn.apply(
+            grad_output, ctx.grid_data, grad_impl, ctx.iterations, ctx.cpp_mode, zero_boundary
+        )
+        return grad, None, None, None, None, None
 
 
 def laplacian_smooth_batch(
@@ -98,9 +130,12 @@ def laplacian_smooth_batch(
           damp a field that alternates sign from voxel to voxel. Use :attr:`~fvdb.SmoothingMode.TAUBIN`
           for such data.
         * The weights are uniform and do not depend on the voxel size. NaN/Inf values are not
-          rejected and spread to their face neighbours each pass. Not differentiable: an input that
-          requires grad raises a ``UserWarning`` (shown according to Python's warning filters). CUDA
-          only.
+          rejected and spread to their face neighbours each pass. CUDA only.
+        * Differentiable with respect to ``field``. The smoothing is affine in the field with a
+          symmetric Jacobian, so the backward is the same smoothing applied to the incoming gradient
+          (with zero boundary values) and costs one forward call. The sign that selects ``-b`` or
+          ``+b`` for an inactive face is piecewise constant, so it contributes no gradient.
+          ``boundary_values`` gets no gradient.
         * Synchronization: none when ``field`` shares the grid's offsets and ``boundary_values`` are
           Python numbers or a host tensor. A field shares them when it is built with
           :meth:`~fvdb.GridBatch.jagged_like`, or comes from such a field: ``laplacian_smooth`` and
@@ -112,10 +147,11 @@ def laplacian_smooth_batch(
 
     .. seealso:: :func:`laplacian_smooth_single`, :func:`reinitialize_sdf_batch`
     """
-    _warn_if_requires_grad(field.jdata)
     boundary = _boundary_values(boundary_values, grid.grid_count)
-    result = _fvdb_cpp.laplacian_smooth(grid.data, field._impl, iterations, _to_cpp_smoothing(smoothing_mode), boundary)
-    return JaggedTensor(impl=result)
+    out = _LaplacianSmoothFn.apply(
+        field.jdata, grid.data, field._impl, iterations, _to_cpp_smoothing(smoothing_mode), boundary
+    )
+    return JaggedTensor(impl=field._impl.jagged_like(out))
 
 
 def laplacian_smooth_single(
@@ -147,7 +183,6 @@ def laplacian_smooth_single(
     """
     if not isinstance(field, torch.Tensor):
         raise TypeError(f"field must be a torch.Tensor, got {type(field).__name__}")
-    _warn_if_requires_grad(field)
     boundary = _boundary_values(boundary_value, 1)
     if field.dim() > 0 and field.shape[0] == grid.num_voxels and field.device == grid.device:
         # Shares the grid's offsets, so no device work; JaggedTensor(field) would build them on the
@@ -155,5 +190,6 @@ def laplacian_smooth_single(
         field_impl = grid.data.jagged_like(field)
     else:
         field_impl = JaggedTensor(field)._impl  # let the op report the mismatch
-    result = _fvdb_cpp.laplacian_smooth(grid.data, field_impl, iterations, _to_cpp_smoothing(smoothing_mode), boundary)
-    return JaggedTensor(impl=result).jdata
+    return _LaplacianSmoothFn.apply(
+        field, grid.data, field_impl, iterations, _to_cpp_smoothing(smoothing_mode), boundary
+    )

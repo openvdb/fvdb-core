@@ -103,13 +103,80 @@ class LaplacianSmoothTests(unittest.TestCase):
         self.assertTrue(torch.equal(out, self.sdf))
         self.assertNotEqual(out.data_ptr(), self.sdf.data_ptr())
 
-    def test_result_has_no_gradient_for_any_iteration_count(self):
-        field = self.sdf.clone().requires_grad_(True)
-        for iterations in (0, 1):
-            with self.subTest(iterations=iterations):
-                with self.assertWarnsRegex(UserWarning, "not differentiable"):
-                    out = self.grid.laplacian_smooth(field, iterations=iterations)
-                self.assertFalse(out.requires_grad)
+    def test_gradient_matches_reference(self):
+        """The backward matches autograd through the float64 torch transcription of the kernel."""
+        n = self.grid.num_voxels
+        fields = {
+            "scalar sdf": self.sdf.double(),
+            "channels": torch.randn(n, 3, device=self.device, dtype=torch.float64),
+        }
+        for name, field in fields.items():
+            upstream = torch.randn_like(field)
+            for mode in (fvdb.SmoothingMode.MEAN_CURVATURE, fvdb.SmoothingMode.TAUBIN):
+                for boundary in (None, self.bw):
+                    with self.subTest(field=name, mode=mode.name, boundary=boundary):
+                        x = field.clone().requires_grad_(True)
+                        out = self.grid.laplacian_smooth(x, iterations=3, smoothing_mode=mode, boundary_value=boundary)
+                        (grad,) = torch.autograd.grad(out, x, upstream)
+                        x_ref = field.clone().requires_grad_(True)
+                        ref = reference_smooth(self.grid, x_ref, 3, mode, boundary)
+                        (expected,) = torch.autograd.grad(ref, x_ref, upstream)
+                        self.assertLess((grad - expected).abs().max().item(), 1e-12)
+
+    def test_gradcheck(self):
+        # A small grid with inactive faces on every side, and a field kept away from zero so the
+        # finite differences never flip the sign that picks -b or +b.
+        grid = _dense_cube_grid(self.vx, half=3, device=self.device).pruned_grid(
+            torch.rand(343, device=self.device) < 0.7
+        )
+        field = torch.randn(grid.num_voxels, 2, device=self.device, dtype=torch.float64)
+        field = field + 0.1 * field.sign()
+        for mode in (fvdb.SmoothingMode.MEAN_CURVATURE, fvdb.SmoothingMode.TAUBIN):
+            for boundary in (None, 0.2):
+                with self.subTest(mode=mode.name, boundary=boundary):
+                    x = field.clone().requires_grad_(True)
+
+                    def fn(t, mode=mode, boundary=boundary):
+                        return grid.laplacian_smooth(t, iterations=2, smoothing_mode=mode, boundary_value=boundary)
+
+                    self.assertTrue(torch.autograd.gradcheck(fn, (x,)))
+                    self.assertTrue(torch.autograd.gradgradcheck(fn, (x,)))
+
+    def test_zero_iterations_gradient_is_identity(self):
+        x = self.sdf.clone().requires_grad_(True)
+        out = self.grid.laplacian_smooth(x, iterations=0, boundary_value=self.bw)
+        upstream = torch.randn_like(out)
+        (grad,) = torch.autograd.grad(out, x, upstream)
+        self.assertTrue(torch.equal(grad, upstream))
+
+    def test_no_autograd_history_without_requires_grad(self):
+        out = self.grid.laplacian_smooth(self.sdf, iterations=2)
+        self.assertFalse(out.requires_grad)
+        self.assertIsNone(out.grad_fn)
+
+    def test_batch_gradient_matches_single_with_per_grid_boundary(self):
+        halves = [6, 5, 4]
+        gb = fvdb.GridBatch.from_points(fvdb.JaggedTensor([self._cube_points(h) for h in halves]), voxel_sizes=self.vx)
+        values = torch.randn(gb.total_voxels, 2, device=self.device, dtype=torch.float64)
+        upstream = torch.randn_like(values)
+        boundary = [0.1, 0.2, 0.3]
+        x = values.clone().requires_grad_(True)
+        out = gb.laplacian_smooth(
+            gb.jagged_like(x), iterations=2, smoothing_mode=fvdb.SmoothingMode.TAUBIN, boundary_values=boundary
+        )
+        self.assertTrue(out.jdata.requires_grad)
+        (grad,) = torch.autograd.grad(out.jdata, x, upstream)
+        grad_jt = gb.jagged_like(grad)
+        upstream_jt = gb.jagged_like(upstream)
+        values_jt = gb.jagged_like(values)
+        for i, h in enumerate(halves):
+            single = fvdb.Grid.from_points(self._cube_points(h), voxel_size=self.vx)
+            xi = values_jt[i].jdata.clone().requires_grad_(True)
+            outi = single.laplacian_smooth(
+                xi, iterations=2, smoothing_mode=fvdb.SmoothingMode.TAUBIN, boundary_value=boundary[i]
+            )
+            (expected,) = torch.autograd.grad(outi, xi, upstream_jt[i].jdata)
+            self.assertLess((grad_jt[i].jdata - expected).abs().max().item(), 1e-12)
 
     def test_grid_derived_fields_need_no_synchronization(self):
         """A field sharing the grid's offsets, with host boundary values, adds no host-device sync."""
@@ -130,6 +197,21 @@ class LaplacianSmoothTests(unittest.TestCase):
             for grid, values, b in cases:
                 out = grid.laplacian_smooth(values, 2, fvdb.SmoothingMode.MEAN_CURVATURE, b)
                 grid.laplacian_smooth(out, 1, fvdb.SmoothingMode.MEAN_CURVATURE, b)  # chained output
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+    def test_backward_needs_no_synchronization(self):
+        """The backward reuses the forward's offsets and passes host boundary values, so it adds no sync."""
+        x = self.sdf.clone().requires_grad_(True)
+        upstream = torch.randn_like(self.sdf)
+        for b in (None, self.bw):  # warm up
+            torch.autograd.grad(self.grid.laplacian_smooth(x, 2, fvdb.SmoothingMode.TAUBIN, b), x, upstream)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            for b in (None, self.bw):
+                out = self.grid.laplacian_smooth(x, 2, fvdb.SmoothingMode.TAUBIN, b)
+                torch.autograd.grad(out, x, upstream)
         finally:
             torch.cuda.set_sync_debug_mode("default")
 

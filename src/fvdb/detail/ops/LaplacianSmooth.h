@@ -31,8 +31,9 @@ enum class SmoothingMode : int32_t {
 ///     out = (1 - weight) * in + weight * (mean of the 6 face-neighbour values),
 /// reading the pre-pass field (Jacobi update), for every channel independently; at weight 1 this
 /// is exactly the neighbour mean. The grid topology is unchanged and the result has the same
-/// per-voxel ordering and shape as @p field. Not differentiable: the result never carries autograd
-/// history (the Python wrappers warn when the input requires grad).
+/// per-voxel ordering and shape as @p field. The result carries no autograd history; the Python
+/// wrappers differentiate it by running this op on the incoming gradient with zero boundary values
+/// (the operator is affine with a symmetric Jacobian).
 ///
 /// Synchronization: none for a single grid or for a batch field that shares the grid's offsets
 /// tensor, given host boundary values. A field shares it when built with GridBatch.jagged_like, or
