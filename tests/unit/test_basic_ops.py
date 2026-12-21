@@ -2372,6 +2372,56 @@ class TestBasicOps(unittest.TestCase):
         sampled_u = grid2_u.sample_trilinear(pts, tsdf2_u_2d).jdata.flatten()
         torch.testing.assert_close(sampled_u, expected_tsdf_u, atol=atol, rtol=0)
 
+    @expand_tests(list(itertools.product(["cuda"], [torch.float32, torch.float64])))
+    def test_integrate_tsdf_zero_weight_pixels_add_no_voxels(self, device, dtype):
+        """Pixels with zero weight must not add voxels: not at their (untrusted) depth, and not at the camera."""
+        voxel_size = 0.1
+        trunc_dist = 0.3
+        img_h, img_w = 20, 20
+        depth = 1.0
+
+        # Three grids: half the image masked out with a huge depth behind it, every pixel masked
+        # out, and no pixel masked out. The middle one checks that compaction keeps the batch
+        # offsets right.
+        grid = GridBatch.from_zero_voxels(device, voxel_sizes=[[voxel_size] * 3] * 3, origins=[[0.0, 0.0, 0.0]] * 3)
+        tsdf = grid.jagged_like(torch.zeros(0, device=device, dtype=dtype))
+        weights = grid.jagged_like(torch.zeros(0, device=device, dtype=dtype))
+
+        cam_to_world = torch.eye(4, device=device, dtype=dtype).unsqueeze(0).repeat(3, 1, 1)
+        proj = (
+            torch.tensor([[20.0, 0, img_w / 2], [0, 20.0, img_h / 2], [0, 0, 1]], device=device, dtype=dtype)
+            .unsqueeze(0)
+            .repeat(3, 1, 1)
+        )
+
+        depth_imgs = torch.full((3, img_h, img_w), depth, device=device, dtype=dtype)
+        weight_imgs = torch.ones((3, img_h, img_w), device=device, dtype=dtype)
+        depth_imgs[0, :, img_w // 2 :] = 1.0e6
+        weight_imgs[0, :, img_w // 2 :] = 0.0
+        depth_imgs[1] = 1.0e6
+        weight_imgs[1] = 0.0
+
+        out_grid, _, _ = grid.integrate_tsdf(
+            trunc_dist, proj, cam_to_world, tsdf, weights, depth_imgs, weight_images=weight_imgs
+        )
+
+        self.assertGreater(out_grid.num_voxels_at(0), 0)
+        self.assertEqual(out_grid.num_voxels_at(1), 0)
+        self.assertGreater(out_grid.num_voxels_at(2), 0)
+
+        # Every voxel lies within the truncation band (plus rounding) of the trusted surface, so
+        # none sits at the far depth or around the camera at the origin.
+        slack = trunc_dist + 2 * voxel_size
+        world = out_grid.voxel_to_world(out_grid.ijk.float())
+        for bi in (0, 2):
+            z = world[bi].jdata[:, 2]
+            self.assertTrue(
+                torch.all((z > depth - slack) & (z < depth + slack)), f"grid {bi}: z in {z.min()}..{z.max()}"
+            )
+
+        # Masking out half the image only removes voxels; it never adds any.
+        self.assertLess(out_grid.num_voxels_at(0), out_grid.num_voxels_at(2))
+
     @parameterized.expand(all_device_dtype_combos + bfloat16_combos)
     def test_refine_empty_grid(self, device, dtype):
         grid = GridBatch.from_dense(1, [32, 32, 32], [0, 0, 0], voxel_sizes=1.0 / 32, origins=[0, 0, 0], device=device)

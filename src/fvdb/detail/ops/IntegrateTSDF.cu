@@ -370,11 +370,11 @@ unprojectDepthMapToPoints(const torch::Tensor &depthImages,
 c10::intrusive_ptr<GridBatchData>
 buildPointGrid(const double truncationMargin,
                const torch::Tensor &unprojectedPoints,
+               const torch::Tensor &weightImages,
                const GridBatchData &grid) {
+    const int64_t batchSize = unprojectedPoints.size(0);
     std::vector<int64_t> numPadVoxels;
-    std::vector<torch::Tensor> jaggedPointsList;
-    for (auto i = 0; i < unprojectedPoints.size(0); ++i) {
-        jaggedPointsList.push_back(unprojectedPoints[i]);
+    for (auto i = 0; i < batchSize; ++i) {
         const auto minVoxLengthI = grid.voxelSizeAt(i).min();
         const auto numPadVoxelsI = static_cast<int32_t>(ceil(truncationMargin / minVoxLengthI));
         TORCH_CHECK(numPadVoxelsI > 0,
@@ -393,7 +393,35 @@ buildPointGrid(const double truncationMargin,
                     ". Use a larger voxel size or a smaller truncation margin.");
         numPadVoxels.push_back(numPadVoxelsI);
     }
-    const JaggedTensor jaggedPoints(jaggedPointsList);
+
+    // Empty weights mean every pixel counts, matching integrateTSDFKernel's convention.
+    const JaggedTensor jaggedPoints = [&]() {
+        if (weightImages.size(0) == 0) {
+            std::vector<torch::Tensor> jaggedPointsList;
+            for (auto i = 0; i < batchSize; ++i) {
+                jaggedPointsList.push_back(unprojectedPoints[i]);
+            }
+            return JaggedTensor(jaggedPointsList);
+        }
+
+        // Only the pixels integrateTSDFKernel can integrate (it skips weight <= 0) may size the
+        // grid. The depth at a zero-weight pixel is untrusted by construction, so unprojecting it
+        // could grow the allocation without bound around a sample that is never integrated.
+        // The points are removed, not moved, so they add no voxels at all. Reading back the number
+        // kept is this step's one device sync.
+        const torch::Tensor keep    = weightImages.reshape({batchSize, -1}).le(0).logical_not();
+        const torch::Tensor counts  = keep.sum(1);
+        const int64_t numKept       = counts.sum().item<int64_t>();
+        const torch::Tensor keptIdx = at::nonzero_static(keep.reshape({-1}), numKept).reshape({-1});
+        const torch::Tensor keptPoints =
+            unprojectedPoints.reshape({-1, 3}).index_select(0, keptIdx);
+        const torch::Tensor offsets =
+            torch::cat({torch::zeros({1}, counts.options()), counts.cumsum(0)})
+                .to(JOffsetsScalarType);
+        const torch::Tensor listIds = torch::empty({0, 1}, counts.options().dtype(JLIdxScalarType));
+        return JaggedTensor::from_data_offsets_and_list_ids_unsafe(
+            keptPoints, offsets, listIds, batchSize);
+    }();
 
     std::vector<nanovdb::Vec3d> voxelSizes;
     std::vector<nanovdb::Vec3d> origins;
@@ -829,18 +857,28 @@ integrateTSDFImpl(const c10::intrusive_ptr<GridBatchData> grid,
     const torch::Tensor squeezedDepthImages =
         depthImages.dim() == 4 ? depthImages.squeeze(-1) : depthImages;
 
+    // Same squeeze for the optional per-pixel fusion weights. These bound the point grid in step 2
+    // as well as the integration in step 3, so they have to be resolved up front.
+    const auto weightImagesValue = weightImages.has_value()
+                                       ? weightImages.value()
+                                       : torch::empty({0, 0, 0}, squeezedDepthImages.options());
+    const auto weightImagesSqueezed =
+        weightImagesValue.dim() == 4 ? weightImagesValue.squeeze(-1) : weightImagesValue;
+
     // Step 0: Inverse camera and projection matrices (using float32 precision for stability if
     // the inputs are float16). We need to compute the inverse of the camera-to-world matrices
     // and the projection matrices to unproject the depth maps to 3D points.
     const auto [projectionMats, invProjectionMats, camToWorldMats, worldToCamMats] =
         getCameraMatrices(projectionMatrices, camToWorldMatrices);
 
-    // Step 1: Unproject the depth maps to 3D pointsauto
+    // Step 1: Unproject the depth maps to 3D points
     const torch::Tensor unprojectedPoints = unprojectDepthMapToPoints(
         squeezedDepthImages, projectionMats, invProjectionMats, camToWorldMats);
 
-    // Step 2: Build union grid grid from unprojected points and merge into with the old grid
-    const auto pointGrid = buildPointGrid(truncationMargin, unprojectedPoints, *grid);
+    // Step 2: Build union grid from the unprojected points that fusion can use (weight > 0)
+    // and merge it with the old grid
+    const auto pointGrid =
+        buildPointGrid(truncationMargin, unprojectedPoints, weightImagesSqueezed, *grid);
     const auto unionGrid = ops::mergeGrids(*pointGrid, *grid);
 
     // Features are optional. If you don't pass them in, we will use placeholder values which are
@@ -860,11 +898,6 @@ integrateTSDFImpl(const c10::intrusive_ptr<GridBatchData> grid,
         }
     }();
 
-    const auto weightImagesValue = weightImages.has_value()
-                                       ? weightImages.value()
-                                       : torch::empty({0, 0, 0}, squeezedDepthImages.options());
-    const auto weightImagesSqueezed =
-        weightImagesValue.dim() == 4 ? weightImagesValue.squeeze(-1) : weightImagesValue;
     // Step 3: Integrate weights, tsdf values, and feautures into the output tensor
     const auto [outTsdf, outWeights, outFeatures] = doIntegrate(truncationMargin,
                                                                 squeezedDepthImages,
