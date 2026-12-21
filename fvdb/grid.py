@@ -897,7 +897,7 @@ class Grid:
         For each query point the 8 nearest voxel centers are checked and the value of the closest active one is returned.
         Points where none of the 8 surrounding voxel centers are active return zero.
 
-        .. note:: Supports backpropagation w.r.t. ``voxel_data``.
+        .. note:: Supports backpropagation w.r.t. ``voxel_data``; ``points`` get no gradient.
 
         Args:
             points (torch.Tensor): World-space points of shape ``(N, 3)``.
@@ -916,7 +916,8 @@ class Grid:
     def sample_trilinear(self, points: torch.Tensor, voxel_data: torch.Tensor) -> torch.Tensor:
         """Sample voxel data at world-space points using trilinear interpolation.
 
-        .. note:: Supports backpropagation. Samples outside the grid return zero.
+        .. note:: Supports backpropagation w.r.t. both ``voxel_data`` and ``points`` (first derivatives
+            only). Samples outside the grid return zero.
 
         Args:
             points (torch.Tensor): World-space points of shape ``(N, 3)``.
@@ -935,7 +936,8 @@ class Grid:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample voxel data using trilinear interpolation and return spatial gradients.
 
-        .. note:: Supports backpropagation. Samples outside the grid return zero.
+        .. note:: Supports backpropagation w.r.t. ``voxel_data`` (not ``points``). Samples outside the
+            grid return zero.
 
         Args:
             points (torch.Tensor): World-space points of shape ``(N, 3)``.
@@ -954,7 +956,8 @@ class Grid:
     def sample_bezier(self, points: torch.Tensor, voxel_data: torch.Tensor) -> torch.Tensor:
         """Sample voxel data at world-space points using Bezier interpolation.
 
-        .. note:: Supports backpropagation. Samples outside the grid return zero.
+        .. note:: Supports backpropagation w.r.t. both ``voxel_data`` and ``points`` (first derivatives
+            only). Samples outside the grid return zero.
 
         Args:
             points (torch.Tensor): World-space points of shape ``(N, 3)``.
@@ -973,7 +976,8 @@ class Grid:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample voxel data using Bezier interpolation and return spatial gradients.
 
-        .. note:: Supports backpropagation. Samples outside the grid return zero.
+        .. note:: Supports backpropagation w.r.t. ``voxel_data`` (not ``points``). Samples outside the
+            grid return zero.
 
         Args:
             points (torch.Tensor): World-space points of shape ``(N, 3)``.
@@ -995,7 +999,8 @@ class Grid:
         Each point distributes its data to surrounding voxels using trilinear
         interpolation weights.
 
-        .. note:: Supports backpropagation.
+        .. note:: Supports backpropagation w.r.t. both ``points_data`` and ``points`` (first derivatives
+            only).
 
         Args:
             points (torch.Tensor): World-space point positions of shape
@@ -1017,7 +1022,8 @@ class Grid:
         Each point distributes its data to surrounding voxels using cubic Bezier
         interpolation weights.
 
-        .. note:: Supports backpropagation.
+        .. note:: Supports backpropagation w.r.t. both ``points_data`` and ``points`` (first derivatives
+            only).
 
         Args:
             points (torch.Tensor): World-space point positions of shape
