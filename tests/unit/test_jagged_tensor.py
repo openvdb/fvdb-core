@@ -3449,5 +3449,134 @@ class TestEmptyStructures(unittest.TestCase):
         self.assertEqual(c.jdata.tolist(), [0.0, 1.0, 2.0, 0.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0])
 
 
+class TestLShapeKnownOnHost(unittest.TestCase):
+    """Constructors that hold the list sizes on the host fill the lshape cache (issue #914), so
+    reading lshape, on the result or on a jagged_like of it, costs no device-to-host copy."""
+
+    def setUp(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is required")
+        self.device = torch.device("cuda")
+
+    def _assert_lshape_without_sync(self, jt, expected):
+        derived = jt.jagged_like(jt.jdata + 1)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            lshape = jt.lshape
+            derived_lshape = derived.jagged_like(derived.jdata).lshape
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        self.assertEqual(lshape, expected)
+        self.assertEqual(derived_lshape, expected)
+
+    def _rand(self, n):
+        return torch.rand(n, 3, device=self.device)
+
+    def test_single_tensor(self):
+        self._assert_lshape_without_sync(fvdb.JaggedTensor(self._rand(5)), [5])
+
+    def test_list_of_tensors(self):
+        self._assert_lshape_without_sync(fvdb.JaggedTensor([self._rand(4)]), [4])
+        self._assert_lshape_without_sync(fvdb.JaggedTensor([self._rand(4), self._rand(0), self._rand(2)]), [4, 0, 2])
+
+    def test_list_of_lists_of_tensors(self):
+        self._assert_lshape_without_sync(fvdb.JaggedTensor([[self._rand(3)]]), [[3]])
+        jt = fvdb.JaggedTensor([[self._rand(3), self._rand(1)], [], [self._rand(2)]])
+        self._assert_lshape_without_sync(jt, [[3, 1], [], [2]])
+
+    def test_lsizes(self):
+        self._assert_lshape_without_sync(fvdb.JaggedTensor.from_ones([6], [2], device=self.device), [6])
+        self._assert_lshape_without_sync(fvdb.JaggedTensor.from_zeros([2, 0, 5], [2], device=self.device), [2, 0, 5])
+        self._assert_lshape_without_sync(fvdb.JaggedTensor.from_ones([[6]], [2], device=self.device), [[6]])
+        jt = fvdb.JaggedTensor.from_rand([[2, 3], [], [1]], [2], device=self.device)
+        self._assert_lshape_without_sync(jt, [[2, 3], [], [1]])
+
+    def test_grid_jagged_like(self):
+        points = fvdb.JaggedTensor([torch.randn(n, 3, device=self.device) for n in (200, 50, 120)])
+        grid = fvdb.GridBatch.from_points(points, voxel_sizes=0.1)
+        feats = grid.jagged_like(torch.rand(grid.total_voxels, 8, device=self.device))
+        expected = torch.diff(feats.joffsets).tolist()
+        self.assertEqual(expected, grid.num_voxels.tolist())
+        self._assert_lshape_without_sync(feats, expected)
+
+        data = torch.rand(grid.total_voxels, device=self.device)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            lshape = grid.jagged_like(data).lshape
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        self.assertEqual(lshape, expected)
+
+
+class TestLShapeMatchesOffsets(unittest.TestCase):
+    """The lshape that constructors store from host sizes (issue #914) equals the lshape computed
+    from the offsets and list ids of the same JaggedTensor, including empty structures."""
+
+    devices = [["cpu"], ["cuda"]]
+
+    def _assert_matches_offsets(self, jt, num_outer_lists, expected):
+        # from_data_offsets_and_list_ids starts with no stored sizes, so its lshape is computed from
+        # the structure tensors.
+        cold = fvdb.JaggedTensor.from_data_offsets_and_list_ids(
+            jt.jdata, jt.joffsets, jt.jlidx, num_outer_lists=num_outer_lists
+        )
+        self.assertEqual(cold.lshape, expected)
+        self.assertEqual(jt.lshape, expected)
+
+    def _rand(self, device, n):
+        return torch.rand(n, 2, device=device)
+
+    def test_empty_list(self):
+        self._assert_matches_offsets(fvdb.JaggedTensor([]), 0, [])
+
+    @parameterized.expand(devices)
+    def test_constructors(self, device):
+        if device == "cuda" and not torch.cuda.is_available():
+            self.skipTest("CUDA is required")
+        r = lambda n: self._rand(device, n)
+        self._assert_matches_offsets(fvdb.JaggedTensor(r(4)), 1, [4])
+        self._assert_matches_offsets(fvdb.JaggedTensor([r(0)]), 1, [0])
+        self._assert_matches_offsets(fvdb.JaggedTensor([r(3), r(0), r(2)]), 3, [3, 0, 2])
+        self._assert_matches_offsets(fvdb.JaggedTensor([[], []]), 2, [[], []])
+        self._assert_matches_offsets(fvdb.JaggedTensor([[r(2)]]), 1, [[2]])
+        self._assert_matches_offsets(fvdb.JaggedTensor([[r(1)], [], [r(2), r(0)]]), 3, [[1], [], [2, 0]])
+        self._assert_matches_offsets(fvdb.JaggedTensor([[r(1)], []]), 2, [[1], []])
+        self._assert_matches_offsets(fvdb.JaggedTensor.from_zeros([], device=device), 0, [])
+        self._assert_matches_offsets(fvdb.JaggedTensor.from_zeros([5], device=device), 1, [5])
+        self._assert_matches_offsets(fvdb.JaggedTensor.from_zeros([2, 0, 3], device=device), 3, [2, 0, 3])
+        self._assert_matches_offsets(fvdb.JaggedTensor.from_zeros([[4]], device=device), 1, [[4]])
+        self._assert_matches_offsets(
+            fvdb.JaggedTensor.from_zeros([[2, 1], [], [3]], device=device), 3, [[2, 1], [], [3]]
+        )
+
+    @parameterized.expand(devices)
+    def test_grid_views(self, device):
+        if device == "cuda" and not torch.cuda.is_available():
+            self.skipTest("CUDA is required")
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        points = fvdb.JaggedTensor([torch.randn(n, 3, generator=gen).to(device) for n in (200, 50, 120)])
+        grid = fvdb.GridBatch.from_points(points, voxel_sizes=0.1)
+        for view in (grid, grid[1:], grid[[2, 0]], grid[1]):
+            jt = view.jagged_like(torch.rand(view.total_voxels, device=device))
+            self._assert_matches_offsets(jt, view.grid_count, view.num_voxels.tolist())
+
+    def test_zero_dim_tensor_matches_list_form(self):
+        scalar = torch.tensor(3.0)
+        jt = fvdb.JaggedTensor(scalar)
+        self.assertEqual(jt.jdata.shape, fvdb.JaggedTensor([scalar]).jdata.shape)
+        self._assert_matches_offsets(jt, 1, [1])
+
+    @parameterized.expand(devices)
+    def test_negative_lsizes_raise_value_error(self, device):
+        if device == "cuda" and not torch.cuda.is_available():
+            self.skipTest("CUDA is required")
+        with self.assertRaises(ValueError):
+            fvdb.JaggedTensor.from_zeros([5, -2], device=device)
+        with self.assertRaises(ValueError):
+            fvdb.JaggedTensor.from_zeros([[5], [-2]], device=device)
+
+
 if __name__ == "__main__":
     unittest.main()
