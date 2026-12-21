@@ -29,10 +29,10 @@ if TYPE_CHECKING:
 # gradient of the splatted grid and the point weights the splatted point data. Each Function keeps
 # that data and the points only when the points require grad.
 #
-# The backwards have no backward of their own. With ``create_graph``, a gradient that depends on
-# something requiring grad (the incoming gradient, the points, or the data the point gradient
-# reads) is passed through _SecondDerivativeUnsupported, so a second backward through it raises
-# instead of silently dropping the second-order terms.
+# The backwards have no backward of their own. With ``create_graph``, each gradient that depends on
+# something requiring grad is passed through _SecondDerivativeUnsupported, so differentiating it
+# again raises instead of silently dropping the second-order terms. The data gradient depends on
+# the incoming gradient and the points; the point gradient also on the data it contracts.
 
 
 class _SecondDerivativeUnsupported(torch.autograd.Function):
@@ -48,13 +48,11 @@ class _SecondDerivativeUnsupported(torch.autograd.Function):
         )
 
 
-def _guard_second_order(grads: tuple[torch.Tensor | None, ...], depends_on: list[torch.Tensor]):
-    if not torch.is_grad_enabled():
-        return grads
-    differentiable = [t for t in depends_on if t.requires_grad]
-    if not differentiable:
-        return grads
-    return tuple(None if g is None else _SecondDerivativeUnsupported.apply(g, *differentiable) for g in grads)
+def _guard_second_order(grad: torch.Tensor | None, *depends_on: torch.Tensor | None) -> torch.Tensor | None:
+    differentiable = [t for t in depends_on if t is not None and t.requires_grad]
+    if grad is None or not torch.is_grad_enabled() or not differentiable:
+        return grad
+    return _SecondDerivativeUnsupported.apply(grad, *differentiable)
 
 
 def _sample_backward(ctx: Any, grad_output: torch.Tensor, splat_op, points_grad_op) -> tuple[torch.Tensor | None, ...]:
@@ -67,8 +65,8 @@ def _sample_backward(ctx: Any, grad_output: torch.Tensor, splat_op, points_grad_
             grad_data = splat_op(ctx.grid_data, ctx.pts_impl, grad_output)
         if ctx.needs_input_grad[3]:
             grad_points = points_grad_op(ctx.grid_data, ctx.pts_impl, voxel_data, grad_output)
-    depends_on = [t for t in (grad_output, voxel_data, points) if t is not None]
-    grad_data, grad_points = _guard_second_order((grad_data, grad_points), depends_on)
+    grad_data = _guard_second_order(grad_data, grad_output, points)
+    grad_points = _guard_second_order(grad_points, grad_output, voxel_data, points)
     return grad_data, None, None, grad_points
 
 
@@ -80,8 +78,8 @@ def _splat_backward(ctx: Any, grad_output: torch.Tensor, sample_op, points_grad_
             grad_data = sample_op(ctx.grid_data, ctx.pts_impl, grad_output)[0]
         if ctx.needs_input_grad[3]:
             grad_points = points_grad_op(ctx.grid_data, ctx.pts_impl, grad_output, points_data)
-    depends_on = [t for t in (grad_output, points_data, points) if t is not None]
-    grad_data, grad_points = _guard_second_order((grad_data, grad_points), depends_on)
+    grad_data = _guard_second_order(grad_data, grad_output, points)
+    grad_points = _guard_second_order(grad_points, grad_output, points_data, points)
     return grad_data, None, None, grad_points
 
 
@@ -299,9 +297,10 @@ def sample_trilinear_batch(
 ) -> JaggedTensor:
     """Sample voxel data at world-space points using trilinear interpolation for a grid batch.
 
-    Supports backpropagation w.r.t. both ``voxel_data`` and ``points`` (first derivatives only; a second
-    backward through the gradient raises). The gradient
-    w.r.t. ``points`` jumps across the planes through voxel centres, where trilinear weights have kinks.
+    Supports backpropagation w.r.t. both ``voxel_data`` and ``points``. First derivatives only:
+    where a gradient depends on something that requires grad, differentiating it again raises. The
+    gradient w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear
+    weights have kinks.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -324,9 +323,10 @@ def sample_trilinear_single(
 ) -> torch.Tensor:
     """Sample voxel data at world-space points using trilinear interpolation for a single grid.
 
-    Supports backpropagation w.r.t. both ``voxel_data`` and ``points`` (first derivatives only; a second
-    backward through the gradient raises). The gradient
-    w.r.t. ``points`` jumps across the planes through voxel centres, where trilinear weights have kinks.
+    Supports backpropagation w.r.t. both ``voxel_data`` and ``points``. First derivatives only:
+    where a gradient depends on something that requires grad, differentiating it again raises. The
+    gradient w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear
+    weights have kinks.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.
@@ -415,9 +415,9 @@ def sample_bezier_batch(
 ) -> JaggedTensor:
     """Sample voxel data at world-space points using Bezier interpolation for a grid batch.
 
-    Supports backpropagation w.r.t. both ``voxel_data`` and ``points`` (first derivatives only; a second
-    backward through the gradient raises). The gradient
-    w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
+    Supports backpropagation w.r.t. both ``voxel_data`` and ``points``. First derivatives only:
+    where a gradient depends on something that requires grad, differentiating it again raises. The
+    gradient w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -440,9 +440,9 @@ def sample_bezier_single(
 ) -> torch.Tensor:
     """Sample voxel data at world-space points using Bezier interpolation for a single grid.
 
-    Supports backpropagation w.r.t. both ``voxel_data`` and ``points`` (first derivatives only; a second
-    backward through the gradient raises). The gradient
-    w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
+    Supports backpropagation w.r.t. both ``voxel_data`` and ``points``. First derivatives only:
+    where a gradient depends on something that requires grad, differentiating it again raises. The
+    gradient w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.
@@ -531,9 +531,10 @@ def splat_trilinear_batch(
 ) -> JaggedTensor:
     """Splat point data into voxels using trilinear weights for a grid batch.
 
-    Supports backpropagation w.r.t. both ``points_data`` and ``points`` (first derivatives only; a second
-    backward through the gradient raises). The gradient
-    w.r.t. ``points`` jumps across the planes through voxel centres, where trilinear weights have kinks.
+    Supports backpropagation w.r.t. both ``points_data`` and ``points``. First derivatives only:
+    where a gradient depends on something that requires grad, differentiating it again raises. The
+    gradient w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear
+    weights have kinks.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -556,9 +557,10 @@ def splat_trilinear_single(
 ) -> torch.Tensor:
     """Splat point data into voxels using trilinear weights for a single grid.
 
-    Supports backpropagation w.r.t. both ``points_data`` and ``points`` (first derivatives only; a second
-    backward through the gradient raises). The gradient
-    w.r.t. ``points`` jumps across the planes through voxel centres, where trilinear weights have kinks.
+    Supports backpropagation w.r.t. both ``points_data`` and ``points``. First derivatives only:
+    where a gradient depends on something that requires grad, differentiating it again raises. The
+    gradient w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear
+    weights have kinks.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.
@@ -587,9 +589,9 @@ def splat_bezier_batch(
 ) -> JaggedTensor:
     """Splat point data into voxels using Bezier weights for a grid batch.
 
-    Supports backpropagation w.r.t. both ``points_data`` and ``points`` (first derivatives only; a second
-    backward through the gradient raises). The gradient
-    w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
+    Supports backpropagation w.r.t. both ``points_data`` and ``points``. First derivatives only:
+    where a gradient depends on something that requires grad, differentiating it again raises. The
+    gradient w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -612,9 +614,9 @@ def splat_bezier_single(
 ) -> torch.Tensor:
     """Splat point data into voxels using Bezier weights for a single grid.
 
-    Supports backpropagation w.r.t. both ``points_data`` and ``points`` (first derivatives only; a second
-    backward through the gradient raises). The gradient
-    w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
+    Supports backpropagation w.r.t. both ``points_data`` and ``points``. First derivatives only:
+    where a gradient depends on something that requires grad, differentiating it again raises. The
+    gradient w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.

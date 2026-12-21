@@ -219,7 +219,7 @@ class TestSampleSplatPointsGrad(unittest.TestCase):
         pts = _points(grid, 50, seed=16)
         data = torch.randn(grid.num_voxels, 2, dtype=torch.float64, device=device, requires_grad=True)
         out = _SAMPLE[stencil](grid, pts, data)
-        splat = _SPLAT[stencil](grid, pts, data[:50])
+        splat = _SPLAT[stencil](grid, pts, data[: pts.shape[0]])
         out.sum().backward()
         out.sum().backward()
         splat.sum().backward()
@@ -246,7 +246,7 @@ class TestSampleSplatPointsGrad(unittest.TestCase):
         grid = _grid(device)
         pts = _points(grid, 20, seed=14).requires_grad_()
         data = torch.randn(grid.num_voxels, 1, dtype=torch.float64, device=device)
-        for out in (_SAMPLE[stencil](grid, pts, data), _SPLAT[stencil](grid, pts, data[:20].clone())):
+        for out in (_SAMPLE[stencil](grid, pts, data), _SPLAT[stencil](grid, pts, data[: pts.shape[0]].clone())):
             (gp,) = torch.autograd.grad(out.sum(), pts, create_graph=True)
             torch.testing.assert_close(gp, torch.autograd.grad(out.sum(), pts, retain_graph=True)[0])
             with self.assertRaisesRegex(RuntimeError, "second derivatives are not supported"):
@@ -255,16 +255,39 @@ class TestSampleSplatPointsGrad(unittest.TestCase):
         out = _SAMPLE[stencil](grid, pts, data.clone().requires_grad_())
         torch.autograd.grad(out.sum(), pts, create_graph=True)
 
+    @parameterized.expand([(d, s) for d in _DEVICES for s in _STENCILS])
+    def test_second_order_through_data(self, device, stencil):
+        grid = _grid(device)
+        pts = _points(grid, 20, seed=17).requires_grad_()
+        data = torch.randn(grid.num_voxels, 1, dtype=torch.float64, device=device, requires_grad=True)
+        # Penalty on the point gradient, differentiated w.r.t. the data (a learned SDF): the point
+        # gradient contracts the data, so this second derivative is real and must raise.
+        (gp,) = torch.autograd.grad(_SAMPLE[stencil](grid, pts, data).sum(), pts, create_graph=True)
+        with self.assertRaisesRegex(RuntimeError, "second derivatives are not supported"):
+            torch.autograd.grad(((gp.norm(dim=-1) - 1) ** 2).sum(), data)
+        # The data gradient of a sum does not depend on the data, so its derivative w.r.t. the data
+        # is zero and must not raise.
+        (gd,) = torch.autograd.grad(_SAMPLE[stencil](grid, pts, data).sum(), data, create_graph=True)
+        (second,) = torch.autograd.grad((gd**2).sum(), data, allow_unused=True)
+        self.assertIsNone(second)
+        # Data-only graph with an incoming gradient that depends on the data: raise.
+        out = _SAMPLE[stencil](grid, pts.detach(), data)
+        (gd,) = torch.autograd.grad((out**2).sum(), data, create_graph=True)
+        with self.assertRaisesRegex(RuntimeError, "second derivatives are not supported"):
+            gd.sum().backward()
+
     @parameterized.expand(_DEVICES)
     def test_points_grad_op_checks_list_count(self, device):
         grid = _grid(device)
         pts = _points(grid, 10, seed=15)
         data = torch.randn(grid.num_voxels, 2, dtype=torch.float64, device=device)
         weights = torch.randn(10, 2, dtype=torch.float64, device=device)
-        two_lists = fvdb.JaggedTensor([pts[:5], pts[5:]])
-        for op in (_fvdb_cpp.sample_trilinear_points_grad, _fvdb_cpp.sample_bezier_points_grad):
-            with self.assertRaisesRegex(ValueError, "one list per grid"):
-                op(grid.data, two_lists._impl, data, weights)
+        # The kernel indexes grids by tensor, so two tensors on a one-grid batch must be rejected,
+        # whether they are two outer lists or one list of lists.
+        for jt in (fvdb.JaggedTensor([pts[:5], pts[5:]]), fvdb.JaggedTensor([[pts[:5], pts[5:]]])):
+            for op in (_fvdb_cpp.sample_trilinear_points_grad, _fvdb_cpp.sample_bezier_points_grad):
+                with self.assertRaisesRegex(ValueError, "more tensors than the grid batch has grids"):
+                    op(grid.data, jt._impl, data, weights)
 
     @parameterized.expand(_DEVICES)
     def test_sample_nearest_points_get_no_gradient(self, device):

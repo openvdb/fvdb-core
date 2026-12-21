@@ -27,7 +27,11 @@ enum class Stencil { Trilinear, Bezier };
 
 // sum_c weights[c] * row[c], accumulated in MathType.
 template <typename MathType, typename RowT, typename WeightsT>
-    requires std::floating_point<MathType>
+    requires std::floating_point<MathType> &&
+             requires(const RowT &r, const WeightsT &w, int64_t c) {
+                 static_cast<MathType>(r[c]);
+                 static_cast<MathType>(w[c]);
+             }
 __hostdev__ inline MathType
 contractChannels(const RowT &row, const WeightsT &weights, int64_t numChannels) {
     MathType acc = MathType(0);
@@ -159,8 +163,10 @@ samplePointsGrad(const GridBatchData &batchHdl,
     batchHdl.checkDevice(gridData);
     batchHdl.checkDevice(pointWeights);
     points.check_valid();
-    TORCH_CHECK_VALUE(points.num_outer_lists() == batchHdl.batchSize(),
-                      "points must have one list per grid in the batch");
+    // The kernel reads grid jidx[p], the point's tensor index: keep it inside the batch. (The
+    // sample and splat forwards do not check this; any points they handled pass.)
+    TORCH_CHECK_VALUE(points.num_tensors() <= batchHdl.batchSize(),
+                      "points have more tensors than the grid batch has grids");
     TORCH_CHECK_TYPE(points.is_floating_point(), "points must have a floating point type");
     TORCH_CHECK_TYPE(points.dtype() == gridData.dtype() && points.dtype() == pointWeights.dtype(),
                      "points, data and point weights must have the same type");
