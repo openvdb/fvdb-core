@@ -994,6 +994,13 @@ def ray_implicit_intersection(
     grid_scalars: JaggedTensor,
     eps: float,
 ) -> JaggedTensor: ...
+def ray_implicit_intersection_with_hits(
+    grid: GridBatchData,
+    ray_origins: JaggedTensor,
+    ray_directions: JaggedTensor,
+    grid_scalars: JaggedTensor,
+    eps: float,
+) -> tuple[JaggedTensor, torch.Tensor, torch.Tensor]: ...
 
 # Meshing / TSDF
 def marching_cubes(

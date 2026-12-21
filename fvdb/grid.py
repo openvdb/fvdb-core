@@ -1245,16 +1245,22 @@ class Grid:
         and "negative outside" SDF conventions are therefore handled identically, and a ray that enters
         the bbox already inside the surface is reported at the *exit* of the surface along the ray.
 
+        Supports backpropagation w.r.t. ``grid_scalars``: a hit between two consecutive valid voxels
+        gets the gradient of its linear interpolation; a hit after a gap, or no hit, gets none. Ray
+        origins and directions get no gradient.
+
         Args:
             ray_origins (torch.Tensor): Ray origins of shape ``(N, 3)``.
             ray_directions (torch.Tensor): Ray directions of shape ``(N, 3)``.
             grid_scalars (torch.Tensor): Scalar field of shape
-                ``(num_voxels, 1)``.
-            eps (float): Epsilon for numerical stability.
+                ``(num_voxels,)``.
+            eps (float): Minimum span ``t1 - t0`` of a voxel along the ray (in units of the
+                ray parameter); shorter spans are skipped. Must be non-negative.
 
         Returns:
             intersection_distances (torch.Tensor): Distance along each ray,
-                or ``-1`` if no intersection. Shape ``(N,)``.
+                or ``-1`` if no intersection (every ray, for a grid with no voxels).
+                Shape ``(N,)``.
         """
         from . import functional
 

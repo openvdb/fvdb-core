@@ -11,11 +11,10 @@
 // ---------------------------------------------------------------------------
 // Cache-hint helpers for write-once outputs and read-only inputs.
 //
-// These are deliberately tiny and inline. They route stores through the streaming-store path
-// (`__stwt`, `.CS` qualifier in SASS) so write-once output tensors don't get promoted into L1
-// and evict the voxel-data working set, and route loads through the read-only data cache (`__ldg`,
-// `.NC` qualifier in SASS) so read-mostly side-buffer data shares cache capacity instead of
-// competing with the active-mask leaf data on L1.
+// These are deliberately tiny and inline. They route stores through the write-through cache hint
+// (`__stwt`, PTX `st.global.wt`) for write-once output tensors, and route loads through the
+// read-only data cache (`__ldg`, `.NC` qualifier in SASS) so read-mostly side-buffer data shares
+// cache capacity instead of competing with the active-mask leaf data on L1.
 //
 // `__stwt` and `__ldg` are only available on device, and only for a fixed set of scalar and
 // vector types (see the CUDA C++ Programming Guide, "Load and Store Functions Using Cache
@@ -33,7 +32,8 @@ __hostdev__ __forceinline__ void
 _storeStreaming(T *ptr, const T value) {
 #ifdef __CUDA_ARCH__
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, int> ||
-                  std::is_same_v<T, unsigned int> || std::is_same_v<T, long long> ||
+                  std::is_same_v<T, unsigned int> || std::is_same_v<T, long> ||
+                  std::is_same_v<T, unsigned long> || std::is_same_v<T, long long> ||
                   std::is_same_v<T, unsigned long long>) {
         __stwt(ptr, value);
     } else {
@@ -44,6 +44,7 @@ _storeStreaming(T *ptr, const T value) {
 #endif
 }
 
+// `ptr` must be aligned to 2 * sizeof(T) (true for row starts of a fresh contiguous [N, 2] tensor).
 template <typename T>
 __hostdev__ __forceinline__ void
 _storeStreamingPair(T *ptr, const T a, const T b) {
@@ -52,6 +53,11 @@ _storeStreamingPair(T *ptr, const T a, const T b) {
         __stwt(reinterpret_cast<float2 *>(ptr), make_float2(a, b));
     } else if constexpr (std::is_same_v<T, double>) {
         __stwt(reinterpret_cast<double2 *>(ptr), make_double2(a, b));
+    } else if constexpr (std::is_integral_v<T> && sizeof(T) == sizeof(long long)) {
+        // __stwt has no long2 overload; route 8-byte integers (int64_t is `long` on LP64)
+        // through longlong2.
+        __stwt(reinterpret_cast<longlong2 *>(ptr),
+               make_longlong2(static_cast<long long>(a), static_cast<long long>(b)));
     } else {
         _storeStreaming(ptr + 0, a);
         _storeStreaming(ptr + 1, b);

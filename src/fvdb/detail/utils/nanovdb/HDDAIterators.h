@@ -11,6 +11,7 @@
 #include <c10/util/Half.h>
 
 #include <iostream>
+#include <iterator>
 #include <type_traits>
 
 namespace nanovdb {
@@ -132,7 +133,8 @@ template <typename AccT, typename ScalarT> struct HDDASegmentIterator {
         } while (mHdda.step());
 
         if (!mTimespan.valid(0.0)) {
-            mTimespan.t1 = fminf(mRay.t1(), mHdda.time());
+            // Min, not fminf: fminf would round a double ray's time to float.
+            mTimespan.t1 = nanovdb::math::Min(mRay.t1(), mHdda.time());
         }
         // We didn't hit anything, return
         return mTimespan.valid(0.0);
@@ -219,6 +221,11 @@ template <typename AccT, typename ScalarT, bool LeafOnly> struct HDDAValueIterat
   private:
     __hostdev__ bool
     nextVoxel() {
+        // The step after the last yield went past the end of the ray: stop rather than examine
+        // the voxel beyond it.
+        if (mDone) {
+            return false;
+        }
         do {
             // Fused getDim + isActive convergence: ReadAccessor::getDimAndActive collapses the
             // per-pass getDim and the post-convergence isActive into a single
@@ -263,8 +270,15 @@ template <typename AccT, typename ScalarT, bool LeafOnly> struct HDDAValueIterat
             // collapses to the original isActive check.
             const bool isLeaf = (static_cast<int>(dimActive.dim()) == 1);
             if ((!LeafOnly || isLeaf) && dimActive.active()) {
-                mData = {mHdda.voxel(), TimespanT(mHdda.time(), mHdda.next())};
-                mHdda.step();
+                const CoordT ijk     = mHdda.voxel();
+                const MathType enter = mHdda.time();
+                mDone                = !mHdda.step();
+                // The exit time is the post-step time, clamped to the ray end. Not HDDA::next():
+                // it reduces through fminf, which rounds a double ray's times to float, so a
+                // voxel's exit would differ from the next voxel's entry and callers that test
+                // contiguity by `t0 == previous t1` would never see two voxels as adjacent.
+                const MathType exit = nanovdb::math::Min(mHdda.time(), mHdda.maxTime());
+                mData               = {ijk, TimespanT(enter, exit)};
                 return true;
             }
         } while (mHdda.step());
@@ -274,6 +288,7 @@ template <typename AccT, typename ScalarT, bool LeafOnly> struct HDDAValueIterat
     }
 
     bool mIsValid = false;
+    bool mDone    = false;
     const AccT &mAcc;
     RayTInternal mRay;
     HDDAT mHdda;
