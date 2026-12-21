@@ -5,7 +5,8 @@
 // MarchingCubesFast.h for the full algorithm and dtype-coverage notes.
 //
 // In broad strokes:
-//   - Classify kernel writes per-leaf-voxel uint8 vertex counts.
+//   - Classify pass writes one uint8 vertex count per active voxel, walking
+//     the active voxels through the batch's cached VoxelBlockManagers.
 //   - A prefix sum over those counts gives the emit-vertex offsets and
 //     compacts the surface voxels, so the emit pass touches only
 //     surface voxels rather than every voxel in the grid.
@@ -21,6 +22,7 @@
 #include <fvdb/detail/ops/MarchingCubes.h>
 #include <fvdb/detail/ops/MarchingCubesFast.h>
 #include <fvdb/detail/utils/MarchingCubesData.h>
+#include <fvdb/detail/utils/cuda/ForEachVbmCUDA.cuh>
 #include <fvdb/detail/utils/cuda/GridDim.h>
 
 #include <nanovdb/NanoVDB.h>
@@ -57,11 +59,6 @@ constexpr int MCF_BATCH_SHIFT  = 2 * MCF_VID_BITS;
 constexpr int64_t MCF_BATCH_MAX = int64_t{1} << (63 - MCF_BATCH_SHIFT);
 constexpr int64_t MCF_VOXEL_MAX = int64_t{1} << MCF_VID_BITS;
 
-// Minimum average active voxels per leaf for the fast path. At 64 the
-// classify buffer (512 B per leaf) matches the legacy per-voxel count
-// buffer (8 B per active voxel); sparser grids use the legacy path.
-constexpr int64_t MCF_MIN_VOXELS_PER_LEAF = 64;
-
 __host__ __device__ __forceinline__ int64_t
 mcf_pack_key(int32_t batchIdx, int64_t vid0, int64_t vid1) {
     return (static_cast<int64_t>(batchIdx) << MCF_BATCH_SHIFT) |
@@ -69,43 +66,31 @@ mcf_pack_key(int32_t batchIdx, int64_t vid0, int64_t vid1) {
 }
 
 // -------------------------------------------------------------------------
-// mcfClassifyKernel -- same per-thread state as the legacy classify kernel.
+// mcfClassifyVoxel -- the legacy classify step for one active voxel, run on
+// every active voxel by mcfClassifyKernel through the batch's cached
+// VoxelBlockManagers (one thread per active voxel, independent of leaf
+// occupancy). Writes the voxel's triangle-vertex count to nVerts[voxelIdx].
 //
 // Templated on the SDF input scalar type (float or at::Half) so that
 // fp16 callers don't need a 2x-size transient fp32 upcast of the input
-// buffer: the kernel loads fp16 directly and casts to float on the fly
-// via c10::Half's `operator float()` (lowers to a single F2F.F32.F16
-// instruction per load on sm_89+). Internal arithmetic is all fp32 to
-// keep numerics identical across dtypes -- the kernel's per-thread state
-// and compile-time-indexed vertex positions need the dynamic range.
+// buffer: the loads cast fp16 to float on the fly via c10::Half's
+// `operator float()` (lowers to a single F2F.F32.F16 instruction per load
+// on sm_89+). Internal arithmetic is all fp32 to keep numerics identical
+// across dtypes.
 // -------------------------------------------------------------------------
 
 template <typename InputT>
-__global__ void
-mcfClassifyKernel(fvdb::GridBatchData::Accessor batchAcc,
-                  const InputT *__restrict__ sdfData,
-                  const float level,
-                  uint8_t *__restrict__ nVertsPerLv) {
-    constexpr uint64_t VOXELS_PER_LEAF = nanovdb::OnIndexTree::LeafNodeType::NUM_VALUES;
-
-    const uint64_t lvIdx = (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-    const uint64_t totalLeafVoxels =
-        static_cast<uint64_t>(batchAcc.totalLeaves()) * VOXELS_PER_LEAF;
-    if (lvIdx >= totalLeafVoxels) {
-        return;
-    }
-
-    const int64_t cumLeafIdx   = static_cast<int64_t>(lvIdx / VOXELS_PER_LEAF);
-    const int64_t leafVoxelIdx = static_cast<int64_t>(lvIdx % VOXELS_PER_LEAF);
-    const JIdxType batchIdx    = batchAcc.leafBatchIndex(cumLeafIdx);
-    const int64_t leafIdx      = cumLeafIdx - batchAcc.leafOffset(batchIdx);
-
+__device__ __forceinline__ void
+mcfClassifyVoxel(const fvdb::GridBatchData::Accessor &batchAcc,
+                 JIdxType batchIdx,
+                 const nanovdb::Coord &ijk,
+                 int64_t voxelIdx,
+                 const InputT *__restrict__ sdfData,
+                 const float level,
+                 uint8_t *__restrict__ nVerts) {
     const nanovdb::OnIndexGrid *grid = batchAcc.grid(batchIdx);
-    const auto &leaf                 = grid->tree().template getFirstNode<0>()[leafIdx];
-    const nanovdb::Coord ijk         = leaf.offsetToGlobalCoord(leafVoxelIdx);
-
-    auto acc                  = grid->getAccessor();
-    const int64_t voxelOffset = batchAcc.voxelOffset(batchIdx);
+    auto acc                         = grid->getAccessor();
+    const int64_t voxelOffset        = batchAcc.voxelOffset(batchIdx);
 
     float sdf_0, sdf_1, sdf_2, sdf_3, sdf_4, sdf_5, sdf_6, sdf_7;
 
@@ -113,7 +98,7 @@ mcfClassifyKernel(fvdb::GridBatchData::Accessor batchAcc,
     {                                                                                       \
         const nanovdb::Coord c = ijk + nanovdb::Coord((DX), (DY), (DZ));                    \
         if (!acc.isActive(c)) {                                                             \
-            nVertsPerLv[lvIdx] = 0;                                                         \
+            nVerts[voxelIdx] = 0;                                                           \
             return;                                                                         \
         }                                                                                   \
         sdf_##IDX = static_cast<float>(sdfData[voxelOffset + acc.getValue(c) - 1]) - level; \
@@ -148,7 +133,21 @@ mcfClassifyKernel(fvdb::GridBatchData::Accessor batchAcc,
     if (sdf_7 < 0.0f)
         cubeType |= 128;
 
-    nVertsPerLv[lvIdx] = static_cast<uint8_t>(fvdb::detail::marchingCubesNumVertsTable[cubeType]);
+    nVerts[voxelIdx] = static_cast<uint8_t>(fvdb::detail::marchingCubesNumVertsTable[cubeType]);
+}
+
+template <typename InputT>
+__global__ void __launch_bounds__(::fvdb::_private::kVbmForEachBlockDim)
+mcfClassifyKernel(const detail::BatchVbm vbm,
+                  const detail::BatchVbmLayout layout,
+                  const InputT *__restrict__ sdfData,
+                  const float level,
+                  uint8_t *__restrict__ nVerts) {
+    ::fvdb::_private::forEachBatchVbmVoxel(
+        vbm, layout, [&](uint32_t gridIdx, const nanovdb::Coord &ijk, int64_t voxelIdx) {
+            mcfClassifyVoxel<InputT>(
+                layout.acc, JIdxType(gridIdx), ijk, voxelIdx, sdfData, level, nVerts);
+        });
 }
 
 // -------------------------------------------------------------------------
@@ -166,30 +165,50 @@ mcfClassifyKernel(fvdb::GridBatchData::Accessor batchAcc,
 
 template <typename InputT>
 __global__ void
-mcfEmitCompactKernel(fvdb::GridBatchData::Accessor batchAcc,
+mcfEmitCompactKernel(const detail::BatchVbm vbm,
+                     const detail::BatchVbmLayout layout,
                      const InputT *__restrict__ sdfData,
                      const float level,
-                     const int64_t *__restrict__ surfaceLvIdx,
+                     const int64_t *__restrict__ surfaceVoxelIdx,
                      const int64_t surfaceCount,
                      const int64_t *__restrict__ csumCompact,
                      torch::PackedTensorAccessor64<float, 3, torch::RestrictPtrTraits> trianglesAcc,
                      int64_t *__restrict__ flatKeys) {
-    constexpr uint64_t VOXELS_PER_LEAF = nanovdb::OnIndexTree::LeafNodeType::NUM_VALUES;
+    using VbmCache = detail::VbmCache;
 
     const int64_t tid = (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
     if (tid >= surfaceCount) {
         return;
     }
 
-    const int64_t lvIdx        = surfaceLvIdx[tid];
-    const int64_t cumLeafIdx   = lvIdx / static_cast<int64_t>(VOXELS_PER_LEAF);
-    const int64_t leafVoxelIdx = lvIdx % static_cast<int64_t>(VOXELS_PER_LEAF);
-    const JIdxType batchIdx    = batchAcc.leafBatchIndex(cumLeafIdx);
-    const int64_t leafIdx      = cumLeafIdx - batchAcc.leafOffset(batchIdx);
+    // Decode the surface voxel's batch-wide index to (grid, ijk) through the VBM's
+    // inverse map: its grid (at most MCF_BATCH_MAX, so a linear scan), then its VBM block
+    // and slot within that grid.
+    const int64_t voxelIdx = surfaceVoxelIdx[tid];
+    uint32_t g             = 0;
+    while (g + 1 < uint32_t(vbm.numGrids) && layout.voxelOffsets[g + 1] <= voxelIdx) {
+        ++g;
+    }
+    const uint64_t i = uint64_t(voxelIdx - layout.voxelOffsets[g]);
+    const detail::BatchVbmView view(
+        layout, uint32_t(vbm.numGrids), vbm.blockCount, vbm.firstLeafID, vbm.jumpMap);
+    uint32_t decodedGrid;
+    nanovdb::Coord ijk;
+    int64_t decodedIdx;
+    if (!::fvdb::_private::decodeBatchVbmVoxel(view,
+                                               layout,
+                                               layout.blockBase(g) +
+                                                   (i >> VbmCache::kLog2BlockWidth),
+                                               int(i & (VbmCache::kBlockWidth - 1)),
+                                               decodedGrid,
+                                               ijk,
+                                               decodedIdx)) {
+        return; // unreachable: every surface voxel is an active voxel of grid g
+    }
+    const fvdb::GridBatchData::Accessor &batchAcc = layout.acc;
+    const JIdxType batchIdx                       = JIdxType(decodedGrid);
 
     const nanovdb::OnIndexGrid *grid    = batchAcc.grid(batchIdx);
-    const auto &leaf                    = grid->tree().template getFirstNode<0>()[leafIdx];
-    const nanovdb::Coord ijk            = leaf.offsetToGlobalCoord(leafVoxelIdx);
     const VoxelCoordTransform transform = batchAcc.primalTransform(batchIdx);
 
     auto acc                  = grid->getAccessor();
@@ -411,15 +430,13 @@ marchingCubesFastImpl(const GridBatchData &batchHdl, const torch::Tensor &sdf, d
     c10::cuda::CUDAGuard guard(sdf.device());
     at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream(sdf.device().index());
 
-    const int64_t totalLeaves         = batchHdl.totalLeaves();
-    constexpr int64_t VOXELS_PER_LEAF = nanovdb::OnIndexTree::LeafNodeType::NUM_VALUES;
-    const int64_t totalLeafVoxels     = totalLeaves * VOXELS_PER_LEAF;
+    const int64_t totalVoxels = batchHdl.totalVoxels();
 
     auto longOpts  = torch::TensorOptions().dtype(torch::kLong).device(sdf.device());
     auto floatOpts = torch::TensorOptions().dtype(torch::kFloat32).device(sdf.device());
     auto byteOpts  = torch::TensorOptions().dtype(torch::kUInt8).device(sdf.device());
 
-    if (totalLeaves == 0) {
+    if (totalVoxels == 0) {
         return marchingCubesLegacy(
             batchHdl,
             JaggedTensor::from_data_indices_and_list_ids(
@@ -433,23 +450,18 @@ marchingCubesFastImpl(const GridBatchData &batchHdl, const torch::Tensor &sdf, d
             level);
     }
 
-    // --- Step 1: classify ---
-    torch::Tensor nVertsPerLv    = torch::empty({totalLeafVoxels}, byteOpts);
-    const int64_t classifyBlocks = GET_BLOCKS(totalLeafVoxels, MCF_BLOCK_SIZE);
-    mcfClassifyKernel<InputT><<<static_cast<unsigned int>(classifyBlocks),
-                                static_cast<unsigned int>(MCF_BLOCK_SIZE),
-                                0,
-                                stream.stream()>>>(batchHdl.deviceAccessor(),
-                                                   sdf.data_ptr<InputT>(),
-                                                   static_cast<float>(level),
-                                                   nVertsPerLv.data_ptr<uint8_t>());
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    // --- Step 1: classify, one byte per active voxel ---
+    torch::Tensor nVerts  = torch::empty({totalVoxels}, byteOpts);
+    const InputT *sdfData = sdf.data_ptr<InputT>();
+    const float levelF    = static_cast<float>(level);
+    launchBatchVbmKernel(
+        batchHdl, &mcfClassifyKernel<InputT>, sdfData, levelF, nVerts.data_ptr<uint8_t>());
 
     // --- Step 2: compact ---
-    torch::Tensor surfaceLvIdx = nVertsPerLv.nonzero().squeeze(-1).contiguous();
-    const int64_t surfaceCount = surfaceLvIdx.size(0);
+    torch::Tensor surfaceVoxelIdx = nVerts.nonzero().squeeze(-1).contiguous();
+    const int64_t surfaceCount    = surfaceVoxelIdx.size(0);
 
-    torch::Tensor nVertsCompact = nVertsPerLv.index_select(0, surfaceLvIdx).to(torch::kLong);
+    torch::Tensor nVertsCompact = nVerts.index_select(0, surfaceVoxelIdx).to(torch::kLong);
     torch::Tensor csumInclusive = torch::cumsum(nVertsCompact, 0);
     const int64_t nTriangles =
         surfaceCount > 0 ? (csumInclusive.index({-1}).item<int64_t>() / 3) : 0;
@@ -468,10 +480,11 @@ marchingCubesFastImpl(const GridBatchData &batchHdl, const torch::Tensor &sdf, d
             <<<static_cast<unsigned int>(emitBlocks),
                static_cast<unsigned int>(MCF_BLOCK_SIZE),
                0,
-               stream.stream()>>>(batchHdl.deviceAccessor(),
-                                  sdf.data_ptr<InputT>(),
-                                  static_cast<float>(level),
-                                  surfaceLvIdx.data_ptr<int64_t>(),
+               stream.stream()>>>(batchHdl.vbm(),
+                                  detail::BatchVbmLayout::of(batchHdl),
+                                  sdfData,
+                                  levelF,
+                                  surfaceVoxelIdx.data_ptr<int64_t>(),
                                   surfaceCount,
                                   csumCompact.data_ptr<int64_t>(),
                                   triangles.packed_accessor64<float, 3, torch::RestrictPtrTraits>(),
@@ -579,16 +592,7 @@ marchingCubesFast(const GridBatchData &batchHdl, const JaggedTensor &field, doub
     const bool fitsPackedKey =
         batchHdl.batchSize() <= MCF_BATCH_MAX && batchHdl.totalVoxels() <= MCF_VOXEL_MAX;
 
-    // The classify step allocates one byte per leaf slot (512 per leaf) and
-    // scans all of them, while the legacy path allocates 8 bytes per active
-    // voxel. Below MCF_MIN_VOXELS_PER_LEAF active voxels per leaf the fast
-    // path would use more memory than the path it replaces, so very sparse
-    // grids stay on the legacy path. A +-3-voxel narrow band averages about
-    // 190 active voxels per leaf, so narrow-band SDFs are unaffected.
-    const bool denseEnoughLeaves =
-        batchHdl.totalVoxels() >= MCF_MIN_VOXELS_PER_LEAF * batchHdl.totalLeaves();
-
-    if (!isCuda || !supportedDtype || !fitsPackedKey || !denseEnoughLeaves) {
+    if (!isCuda || !supportedDtype || !fitsPackedKey) {
         return marchingCubesLegacy(batchHdl, field, level);
     }
     fieldJdata = fieldJdata.contiguous();

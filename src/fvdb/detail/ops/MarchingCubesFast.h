@@ -23,11 +23,13 @@ namespace ops {
 ///
 /// The main differences vs `marchingCubesLegacy` are:
 ///
-///   - **Surface-voxel compaction**: a classify pass writes a per-leaf-
-///     voxel `nVertsPerLv[uint8_t]` array and a prefix-summed offset
-///     table; the emit pass iterates only the surface voxels rather
-///     than every voxel in the grid, dropping work and DRAM traffic
-///     for sparse SDFs.
+///   - **Surface-voxel compaction**: a classify pass runs one thread per
+///     active voxel through the batch's cached VoxelBlockManagers and
+///     writes a one-byte `nVerts` count per active voxel, followed by a
+///     prefix-summed offset table; the emit pass iterates only the
+///     surface voxels, decoding their coordinates through the VBM.
+///     Work and memory scale with active voxels, not leaf slots, so
+///     sparse leaves cost no more than dense ones.
 ///   - **Packed-key dedup**: each triangle vertex is emitted as a
 ///     single packed int64 key `(batchIdx, vid0, vid1)` and deduped
 ///     via 1-D `torch::unique`, replacing the legacy's 3-column
@@ -48,10 +50,7 @@ namespace ops {
 ///
 /// Dtype / device coverage:
 ///   - float32 CUDA: native fast path for batches of up to 8 grids and
-///     2^30 voxels. Larger batches go to `marchingCubesLegacy`, as do
-///     grids averaging fewer than 64 active voxels per leaf, where the
-///     per-leaf-slot classify buffer would use more memory than the
-///     legacy per-voxel one.
+///     2^30 voxels. Larger batches go to `marchingCubesLegacy`.
 ///   - float16 CUDA: as described above; only the final `retVertices`
 ///     tensor (`[nV, 3]` floats, orders of magnitude smaller than the
 ///     SDF) is downcast to fp16 to preserve the public output-dtype

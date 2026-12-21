@@ -2320,9 +2320,9 @@ class TestBasicOps(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for the marching cubes fast path")
     def test_marching_cubes_sparse_leaves_avoid_per_leaf_buffers(self):
         """
-        A grid with one active voxel per leaf stays on the path that allocates
-        per active voxel; the fast path's per-leaf-slot classify buffer would
-        need 512 bytes for every active voxel here.
+        A grid with one active voxel per leaf allocates per active voxel, not
+        per leaf slot: a per-leaf-slot classify buffer would need 512 bytes for
+        every active voxel here.
         """
         import fvdb as fv
 
@@ -2341,6 +2341,36 @@ class TestBasicOps(unittest.TestCase):
         torch.cuda.synchronize()
         peak = torch.cuda.max_memory_allocated() - base
         self.assertLess(peak, 32 * 1024 * 1024)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for the marching cubes fast path")
+    def test_marching_cubes_cuda_matches_cpu_on_sparse_leaves(self):
+        """
+        The CUDA fast path meshes grids with sparsely occupied leaves (here a
+        3^3 blob per 8^3 leaf, 27 active voxels per leaf) exactly as the CPU
+        implementation does, for one grid and for a batch.
+        """
+        gen = torch.Generator().manual_seed(0)
+        offsets = torch.stack(torch.meshgrid(*[torch.arange(-1, 2)] * 3, indexing="ij"), dim=-1).reshape(-1, 3)
+
+        def blobs(count):
+            leaves = torch.randint(-20, 20, (count, 3), generator=gen).unique(dim=0)
+            centres = leaves * 8 + 3
+            return (centres[:, None, :] + offsets[None]).reshape(-1, 3).to(torch.int32)
+
+        ijks = [blobs(400), blobs(250), blobs(100)]
+        for batch in (ijks[:1], ijks):
+            grid = GridBatch.from_ijk(JaggedTensor(list(batch)), voxel_sizes=0.1, origins=0.0)
+            gijk = grid.ijk.jdata.long()
+            centre = torch.div(gijk, 8, rounding_mode="floor") * 8 + 3
+            field = grid.jagged_like((gijk - centre).float().norm(dim=1) - 0.8)
+
+            v_cpu, f_cpu, _ = grid.marching_cubes(field, 0.0)
+            grid_cuda = grid.to("cuda")
+            v_cuda, f_cuda, _ = grid_cuda.marching_cubes(field.to("cuda"), 0.0)
+            for i in range(len(batch)):
+                self.assertGreater(f_cpu[i].jdata.shape[0], 0)
+                torch.testing.assert_close(v_cuda[i].jdata.cpu(), v_cpu[i].jdata, atol=1e-6, rtol=0)
+                self.assertTrue(torch.equal(f_cuda[i].jdata.cpu(), f_cpu[i].jdata), f"B={len(batch)} grid {i} faces")
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_marching_cubes_large_batches_match_per_grid(self):
