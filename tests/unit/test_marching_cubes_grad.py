@@ -109,7 +109,11 @@ class MarchingCubesGradTests(unittest.TestCase):
         grid = fvdb.Grid.from_dense([4, 4, 4], voxel_size=0.1, device=_DEVICES[0])
         ijk = grid.ijk
         field = torch.where(ijk[:, 0] < 2, -1.0, 1.0).double()
-        field[(ijk[:, 0] == 2) & (ijk[:, 1] == 1)] = 0.0  # snapped vertices
+        # A snapped sign-change pair whose denominator squared underflows to zero: dividing by it on the
+        # unselected torch.where branch would make the double backward NaN.
+        row = ijk[:, 1] == 1
+        field[(ijk[:, 0] == 1) & row] = -1e-200
+        field[(ijk[:, 0] == 2) & row] = 1e-200
         x = field.clone().requires_grad_(True)
         v, _, _ = grid.marching_cubes(x, 0.0)
         (g,) = torch.autograd.grad(v.sum(), x, create_graph=True)
@@ -118,7 +122,7 @@ class MarchingCubesGradTests(unittest.TestCase):
 
     def test_snap_threshold_matches_kernel_literal(self):
         # MarchingCubes.cu compares against the float32 literal 1.0e-5f; the public docstring names it.
-        self.assertEqual(_MC_SNAP_EPS, float(torch.tensor(1.0e-5, dtype=torch.float32)))
+        self.assertEqual(_MC_SNAP_EPS, 9.999999747378752e-06)
         doc = fvdb.functional.marching_cubes_batch.__doc__
         assert doc is not None
         self.assertIn("``1e-5``", doc)
@@ -137,6 +141,24 @@ class MarchingCubesGradTests(unittest.TestCase):
         upstream[snapped_vertex] = 1.0
         (grad,) = torch.autograd.grad(v, x, upstream)
         self.assertEqual(grad.abs().max().item(), 0.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "the half-precision level rounding differs only on CUDA")
+    def test_half_field_snap_matches_kernel_on_cuda(self):
+        # The kernel computes half(x - half(level)); x = half(0.1), level = 0.1 gives exactly 0 there and
+        # snaps, but half(float(x) - 0.1) would not, which would give the snapped vertex a gradient.
+        grid = fvdb.Grid.from_dense([4, 4, 4], voxel_size=0.1, device="cuda")
+        ijk = grid.ijk
+        field = torch.where(ijk[:, 0] < 2, -1.0, 1.0).half()
+        on_level = (ijk[:, 0] == 2) & (ijk[:, 1] == 1) & (ijk[:, 2] == 1)
+        field[on_level] = 0.1
+        x = field.clone().requires_grad_(True)
+        v, _, keys = grid.marching_cubes(x, 0.1)
+        snapped_vertex = (keys[:, 1:] == on_level.nonzero()[0, 0]).any(dim=1)
+        self.assertTrue(snapped_vertex.any())
+        upstream = torch.zeros_like(v)
+        upstream[snapped_vertex] = 1.0
+        (grad,) = torch.autograd.grad(v, x, upstream)
+        self.assertEqual(grad[on_level].abs().max().item(), 0.0)
 
     def test_float32_field(self):
         grid = self._batch(_DEVICES[0])

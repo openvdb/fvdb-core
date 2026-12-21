@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import struct
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -18,9 +19,10 @@ if TYPE_CHECKING:
 
 
 # ``sdfInterp`` in MarchingCubes.cu snaps a vertex to a voxel centre, where it does not move with the field, when
-# an endpoint value is within this distance of the level or the two endpoint values differ by less than it. The
-# kernel compares against the float32 literal ``1.0e-5f``, so this is that value, not exactly 1e-5.
-_MC_SNAP_EPS = float(torch.tensor(1.0e-5, dtype=torch.float32))
+# an endpoint value is within this distance of the level (it also tests the endpoint difference, which cannot be
+# that small across a sign change once both endpoints pass). The kernel compares against the float32 literal
+# ``1.0e-5f``, so this is that value, not exactly 1e-5; computed without torch so importing allocates nothing.
+_MC_SNAP_EPS: float = struct.unpack("f", struct.pack("f", 1.0e-5))[0]
 
 
 class _MarchingCubesVerticesFn(torch.autograd.Function):
@@ -54,9 +56,12 @@ class _MarchingCubesVerticesFn(torch.autograd.Function):
         compute_dtype = torch.promote_types(field_data.dtype, torch.float32)
         flat = field_data.reshape(-1)
         batch_idx, idx_a, idx_b = edge_keys[:, 0], edge_keys[:, 1], edge_keys[:, 2]
-        # The kernel subtracts the level in the field's dtype; do the same so the snap tests agree with it.
-        f_a = (flat[idx_a] - ctx.level).to(compute_dtype)
-        f_b = (flat[idx_b] - ctx.level).to(compute_dtype)
+        # The kernel subtracts static_cast<scalar_t>(level) in the field's dtype. Round the level to that dtype
+        # first, as a host 0-dim tensor: a bare Python float would stay in float32 inside a CUDA half kernel, so
+        # the snap tests would disagree with the kernel's. A host scalar needs no device copy.
+        level = torch.tensor(ctx.level, dtype=field_data.dtype)
+        f_a = (flat[idx_a] - level).to(compute_dtype)
+        f_b = (flat[idx_b] - level).to(compute_dtype)
 
         ijk = _fvdb_cpp.active_grid_coords(ctx.grid_data).jdata
         voxel_sizes = ctx.grid_data.voxel_sizes.to(device=flat.device, dtype=compute_dtype)
@@ -117,9 +122,9 @@ def marching_cubes_batch(
         interpolation ``p_a + t (p_b - p_a)``, ``t = f_a / (f_a - f_b)`` with ``f = field - level``,
         between the voxel centres of its edge key, and its gradient flows to ``f_a`` and ``f_b`` with
         the mesh topology held fixed: a gradient step that changes the sign of a voxel changes the
-        mesh, which the gradient does not see. When the field at either endpoint voxel is within
-        ``1e-5`` of ``level``, or the two endpoint values differ by less than ``1e-5``, the kernel
-        snaps the vertex to a voxel centre and it gets no gradient. ``level`` gets no gradient.
+        mesh, which the gradient does not see. When ``field - level`` at either endpoint voxel is
+        within ``1e-5`` of zero (computed in the field's precision), the kernel snaps the vertex to a
+        voxel centre and it gets no gradient. ``level`` gets no gradient.
 
     .. seealso:: :func:`marching_cubes_single`
     """
