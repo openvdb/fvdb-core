@@ -1,0 +1,154 @@
+# Copyright Contributors to the OpenVDB Project
+# SPDX-License-Identifier: Apache-2.0
+#
+"""Gradients of marching-cubes vertices with respect to the scalar field."""
+
+import unittest
+
+import torch
+
+import fvdb
+
+_DEVICES = ["cuda", "cpu"] if torch.cuda.is_available() else ["cpu"]
+
+
+def _sphere_field(grid: fvdb.GridBatch, centre: float, radius: float) -> torch.Tensor:
+    """Signed distance to a sphere at each voxel centre, pushed away from zero.
+
+    The offset keeps every value well clear of the kernel's 1e-5 snap threshold and of sign flips under
+    finite differences, so the mesh topology is fixed around the evaluation point.
+    """
+    xyz = grid.voxel_to_world(grid.ijk.float()).jdata.double()
+    phi = (xyz - centre).norm(dim=-1) - radius
+    return phi + 0.05 * radius * torch.where(phi < 0, -1.0, 1.0).to(phi)
+
+
+def _reference_vertices(grid: fvdb.GridBatch, field: torch.Tensor, keys: torch.Tensor, level: float) -> torch.Tensor:
+    """Differentiable torch reconstruction of the kernel's vertices from their edge keys."""
+    xyz = grid.voxel_to_world(grid.ijk.to(field.dtype)).jdata.to(field.dtype)
+    flat = field.reshape(-1)
+    a, b = keys[:, 1], keys[:, 2]
+    f_a = flat[a] - level
+    f_b = flat[b] - level
+    t = (f_a / (f_a - f_b))[:, None]
+    return xyz[a] + t * (xyz[b] - xyz[a])
+
+
+class MarchingCubesGradTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(0)
+
+    def _batch(self, device: str) -> fvdb.GridBatch:
+        # Same topology, different voxel sizes and origins per grid.
+        return fvdb.GridBatch.from_dense(
+            2,
+            [10, 10, 10],
+            voxel_sizes=[[0.1, 0.1, 0.1], [0.2, 0.15, 0.1]],
+            origins=[[0.0, 0.0, 0.0], [0.3, -0.2, 0.1]],
+            device=device,
+        )
+
+    def _batch_field(self, grid: fvdb.GridBatch) -> torch.Tensor:
+        fields = []
+        for i, radius in enumerate([0.3, 0.55]):
+            gi = grid[i]
+            centre = gi.voxel_to_world(fvdb.JaggedTensor([torch.full((1, 3), 4.5, device=grid.device)])).jdata
+            fields.append(_sphere_field(gi, centre, radius))
+        return torch.cat(fields)
+
+    def test_vertices_match_edge_key_reconstruction(self):
+        for device in _DEVICES:
+            with self.subTest(device=device):
+                grid = self._batch(device)
+                field = self._batch_field(grid)
+                level = 0.01
+                v, _, keys = grid.marching_cubes(grid.jagged_like(field), level)
+                self.assertGreater(v.jdata.shape[0], 0)
+                expected = _reference_vertices(grid, field, keys.jdata, level)
+                self.assertLess((v.jdata - expected).abs().max().item(), 1e-6)
+
+    def test_gradient_matches_reference(self):
+        for device in _DEVICES:
+            for shape in ("flat", "column"):
+                with self.subTest(device=device, shape=shape):
+                    grid = self._batch(device)
+                    field = self._batch_field(grid)
+                    if shape == "column":
+                        field = field[:, None]
+                    level = 0.01
+                    x = field.clone().requires_grad_(True)
+                    v, _, keys = grid.marching_cubes(grid.jagged_like(x), level)
+                    self.assertTrue(v.jdata.requires_grad)
+                    upstream = torch.randn_like(v.jdata)
+                    (grad,) = torch.autograd.grad(v.jdata, x, upstream)
+                    self.assertEqual(grad.shape, field.shape)
+
+                    x_ref = field.clone().requires_grad_(True)
+                    ref = _reference_vertices(grid, x_ref, keys.jdata, level)
+                    (expected,) = torch.autograd.grad(ref, x_ref, upstream)
+                    self.assertLess((grad - expected).abs().max().item(), 1e-9)
+                    self.assertGreater(expected.abs().max().item(), 0.0)
+
+    def test_gradcheck(self):
+        for device in _DEVICES:
+            with self.subTest(device=device):
+                grid = fvdb.Grid.from_dense([6, 6, 6], voxel_size=0.1, origin=[0.05, 0.0, -0.1], device=device)
+                gb = fvdb.GridBatch.from_dense(1, [6, 6, 6], voxel_sizes=0.1, origins=[0.05, 0.0, -0.1], device=device)
+                centre = gb.voxel_to_world(fvdb.JaggedTensor([torch.full((1, 3), 2.5, device=device)])).jdata
+                field = _sphere_field(gb, centre, 0.17).requires_grad_(True)
+
+                def fn(t):
+                    return grid.marching_cubes(t, 0.0)[0]
+
+                self.assertGreater(fn(field).shape[0], 0)
+                self.assertTrue(torch.autograd.gradcheck(fn, (field,)))
+
+    def test_snapped_vertices_have_no_gradient(self):
+        grid = fvdb.Grid.from_dense([4, 4, 4], voxel_size=0.1, device=_DEVICES[0])
+        ijk = grid.ijk
+        field = torch.where(ijk[:, 0] < 2, -1.0, 1.0).double()
+        on_level = (ijk[:, 0] == 2) & (ijk[:, 1] == 1) & (ijk[:, 2] == 1)
+        field[on_level] = 0.0  # exactly on the level: the kernel snaps these vertices to the voxel centre
+        x = field.clone().requires_grad_(True)
+        v, _, keys = grid.marching_cubes(x, 0.0)
+        snapped_vertex = (keys[:, 1:] == on_level.nonzero()[0, 0]).any(dim=1)
+        self.assertTrue(snapped_vertex.any())
+        upstream = torch.zeros_like(v)
+        upstream[snapped_vertex] = 1.0
+        (grad,) = torch.autograd.grad(v, x, upstream)
+        self.assertEqual(grad.abs().max().item(), 0.0)
+
+    def test_float32_field(self):
+        grid = self._batch(_DEVICES[0])
+        field = self._batch_field(grid).float().requires_grad_(True)
+        v, _, _ = grid.marching_cubes(grid.jagged_like(field), 0.0)
+        self.assertEqual(v.jdata.dtype, torch.float32)
+        v.jdata.sum().backward()
+        assert field.grad is not None
+        self.assertEqual(field.grad.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(field.grad).all())
+
+    def test_no_autograd_history_without_requires_grad(self):
+        grid = self._batch(_DEVICES[0])
+        field = self._batch_field(grid)
+        v, _, _ = grid.marching_cubes(grid.jagged_like(field), 0.0)
+        self.assertIsNone(v.jdata.grad_fn)
+        with torch.no_grad():
+            v, _, _ = grid.marching_cubes(grid.jagged_like(field.clone().requires_grad_(True)), 0.0)
+        self.assertIsNone(v.jdata.grad_fn)
+
+    def test_faces_and_keys_unchanged(self):
+        grid = self._batch(_DEVICES[0])
+        field = self._batch_field(grid)
+        v0, f0, k0 = grid.marching_cubes(grid.jagged_like(field), 0.0)
+        v1, f1, k1 = grid.marching_cubes(grid.jagged_like(field.clone().requires_grad_(True)), 0.0)
+        # The kernel deduplicates vertices with index_put_ over duplicate indices, whose write order is
+        # not deterministic, so vertices agree to rounding rather than bitwise.
+        self.assertLess((v0.jdata - v1.jdata.detach()).abs().max().item(), 1e-12)
+        self.assertTrue(torch.equal(f0.jdata, f1.jdata))
+        self.assertTrue(torch.equal(k0.jdata, k1.jdata))
+        self.assertTrue(torch.equal(v0.joffsets, v1.joffsets))
+
+
+if __name__ == "__main__":
+    unittest.main()
