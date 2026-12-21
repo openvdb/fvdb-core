@@ -13,9 +13,8 @@
 //
 // These are deliberately tiny and inline. They route stores through the write-through cache hint
 // (`__stwt`, PTX `st.global.wt`) for write-once output tensors, and route loads through the
-// read-only data cache (`__ldg`,
-// `.NC` qualifier in SASS) so read-mostly side-buffer data shares cache capacity instead of
-// competing with the active-mask leaf data on L1.
+// read-only data cache (`__ldg`, `.NC` qualifier in SASS) so read-mostly side-buffer data shares
+// cache capacity instead of competing with the active-mask leaf data on L1.
 //
 // `__stwt` and `__ldg` are only available on device, and only for a fixed set of scalar and
 // vector types (see the CUDA C++ Programming Guide, "Load and Store Functions Using Cache
@@ -55,7 +54,7 @@ _storeStreamingPair(T *ptr, const T a, const T b) {
     } else if constexpr (std::is_same_v<T, double>) {
         __stwt(reinterpret_cast<double2 *>(ptr), make_double2(a, b));
     } else if constexpr (std::is_integral_v<T> && sizeof(T) == sizeof(long long)) {
-        // There is no long2 vector type; route 8-byte integers (int64_t is `long` on LP64)
+        // __stwt has no long2 overload; route 8-byte integers (int64_t is `long` on LP64)
         // through longlong2.
         __stwt(reinterpret_cast<longlong2 *>(ptr),
                make_longlong2(static_cast<long long>(a), static_cast<long long>(b)));

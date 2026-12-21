@@ -12,7 +12,6 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/util/Half.h>
 
-#include <cmath>
 #include <tuple>
 #include <type_traits>
 
@@ -70,8 +69,8 @@ sgn(const T &val) {
 //    in SASS) so the side-buffer SDF data shares cache capacity instead of contending with the
 //    leaf accessor.
 //  - Time / scalar arithmetic is done in `MathType = at::opmath_type<ScalarT>` so `c10::Half`
-//    rays get fp32-precision interpolation; we cast back to `ScalarT` only at the streaming-store
-//    boundary (the autograd hit times stay in `MathType`).
+//    rays get fp32-precision interpolation; we cast back to `ScalarT` only at the output store
+//    (the autograd hit times stay in `MathType`).
 //  - `EpsZero` is a compile-time flag dispatched from the launcher when `eps == 0`, eliding the
 //    `if (deltaT < eps) continue;` branch which is the overwhelmingly common case.
 //  - `WithHits` (the autograd path) also records, for a contiguous hit, the batch-wide indices and
@@ -250,7 +249,7 @@ RayImplicitIntersection(const GridBatchData &batchHdl,
     batchHdl.checkDevice(rayO);
     batchHdl.checkDevice(rayD);
     batchHdl.checkDevice(gridScalars);
-    TORCH_CHECK_VALUE(std::isfinite(eps) && eps >= 0.0f, "eps must be finite and non-negative");
+    TORCH_CHECK_VALUE(eps >= 0.0f, "eps must be positive or zero"); // as voxels/segments_along_rays
     TORCH_CHECK_VALUE(batchHdl.batchSize() == rayO.num_outer_lists(),
                       "ray_origins must have the same batch size as the grid batch");
     TORCH_CHECK_VALUE(batchHdl.batchSize() == rayD.num_outer_lists(),

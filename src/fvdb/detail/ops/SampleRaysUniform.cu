@@ -25,7 +25,7 @@ _calcDt(ScalarType t, ScalarType coneAngle, ScalarType minStepSize, const Scalar
 }
 
 // Write one sample's (times, rayIdx) and bump the per-ray sample counter. CSEs `rayStartIdx +
-// numSamples` into a single local, and routes the two output tensors through the streaming-store
+// numSamples` into a single local, and routes the two output tensors through the cache-hinted store
 // helpers from <fvdb/detail/utils/cuda/Caching.cuh>. Kept as a plain function template (not a
 // lambda) because NVCC forbids extended __device__ lambdas inside generic lambdas, which is what
 // the launchers use.

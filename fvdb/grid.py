@@ -1255,7 +1255,7 @@ class Grid:
             grid_scalars (torch.Tensor): Scalar field of shape
                 ``(num_voxels,)``.
             eps (float): Minimum span ``t1 - t0`` of a voxel along the ray (in units of the
-                ray parameter); shorter spans are skipped.
+                ray parameter); shorter spans are skipped. Must be non-negative.
 
         Returns:
             intersection_distances (torch.Tensor): Distance along each ray,

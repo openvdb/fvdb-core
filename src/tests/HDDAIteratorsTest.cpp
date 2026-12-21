@@ -236,7 +236,7 @@ TEST(HDDAIterators, DoubleRaySegmentEndsAtRayEnd) {
         nanovdb::math::Vec3<double>(-1.0, 0.5, 0.5),
         nanovdb::math::Vec3<double>(1.0, 0.0, 0.0),
         0.0,
-        7.3); // pins existing behaviour: passes on the pre-branch header too
+        7.3); // not representable in float: the segment end must not be rounded through float
     int count = 0;
     for (auto it = fvdb::HDDASegmentIterator<AccT, double>(ray, acc); it.isValid(); ++it) {
         EXPECT_DOUBLE_EQ(it->t0, 1.0);

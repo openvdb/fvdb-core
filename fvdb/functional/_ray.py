@@ -223,7 +223,7 @@ def ray_implicit_intersection_batch(
         eps (float): Minimum span ``t1 - t0`` of a voxel along the ray (in units of the ray
             parameter); shorter spans are skipped. A hit whose previous valid voxel does not end
             where the hit voxel begins snaps to the hit voxel's entry time (no gradient). Must be
-            finite and non-negative. Default ``0.0``.
+            non-negative. Default ``0.0``.
 
     Returns:
         distances (JaggedTensor): Intersection distance per ray, or ``-1`` if no intersection
@@ -415,7 +415,7 @@ def ray_implicit_intersection_single(
         eps (float): Minimum span ``t1 - t0`` of a voxel along the ray (in units of the ray
             parameter); shorter spans are skipped. A hit whose previous valid voxel does not end
             where the hit voxel begins snaps to the hit voxel's entry time (no gradient). Must be
-            finite and non-negative. Default ``0.0``.
+            non-negative. Default ``0.0``.
 
     Returns:
         distances (torch.Tensor): Intersection distance per ray, or ``-1`` if no intersection

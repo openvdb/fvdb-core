@@ -192,9 +192,10 @@ class TestRayImplicitIntersectionGrad(unittest.TestCase):
         grid = _dense_grid(device)
         s = _sphere(grid, 0.42)
         o, d = _rays(grid, 4, seed=9)
-        for eps in (-1e-3, float("nan"), float("inf")):
-            with self.assertRaises(ValueError, msg=str(eps)):
-                F.ray_implicit_intersection_single(grid, o, d, s, eps=eps)
+        for scalars in (s, s.clone().requires_grad_()):  # plain and autograd entry points
+            for eps in (-1e-3, float("nan")):
+                with self.assertRaises(ValueError, msg=f"{eps} {scalars.requires_grad}"):
+                    F.ray_implicit_intersection_single(grid, o, d, scalars, eps=eps)
 
     @parameterized.expand(_DEVICES)
     def test_batch_size_mismatch_raises(self, device):
