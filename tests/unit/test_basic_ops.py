@@ -2345,30 +2345,39 @@ class TestBasicOps(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for the marching cubes fast path")
     def test_marching_cubes_cuda_matches_cpu_on_sparse_leaves(self):
         """
-        The CUDA fast path meshes grids with sparsely occupied leaves (here a
-        3^3 blob per 8^3 leaf, 27 active voxels per leaf) exactly as the CPU
-        implementation does, for one grid and for a batch.
+        The CUDA fast path meshes grids with sparsely occupied leaves (a 3^3
+        blob per 8^3 leaf, 27 active voxels per leaf) exactly as the CPU
+        implementation does: for one grid, and for a batch that holds an empty
+        grid and blobs whose cubes cross leaf boundaries.
         """
+        leaf = 8  # NanoVDB leaf edge in voxels
+        inside, straddle = 3, leaf - 1  # blob-centre offsets within a leaf; the second crosses into the next leaf
+        radius = 0.8
         gen = torch.Generator().manual_seed(0)
         offsets = torch.stack(torch.meshgrid(*[torch.arange(-1, 2)] * 3, indexing="ij"), dim=-1).reshape(-1, 3)
+        blob_field = offsets.float().norm(dim=1) - radius
 
         def blobs(count):
             leaves = torch.randint(-20, 20, (count, 3), generator=gen).unique(dim=0)
-            centres = leaves * 8 + 3
-            return (centres[:, None, :] + offsets[None]).reshape(-1, 3).to(torch.int32)
+            centre_offset = torch.where(torch.rand(leaves.shape[0], 1, generator=gen) < 0.25, straddle, inside)
+            centres = leaves * leaf + centre_offset
+            ijk = (centres[:, None, :] + offsets[None]).reshape(-1, 3).to(torch.int32)
+            return ijk, blob_field.repeat(centres.shape[0])
 
-        ijks = [blobs(400), blobs(250), blobs(100)]
-        for batch in (ijks[:1], ijks):
-            grid = GridBatch.from_ijk(JaggedTensor(list(batch)), voxel_sizes=0.1, origins=0.0)
-            gijk = grid.ijk.jdata.long()
-            centre = torch.div(gijk, 8, rounding_mode="floor") * 8 + 3
-            field = grid.jagged_like((gijk - centre).float().norm(dim=1) - 0.8)
+        empty = (torch.zeros(0, 3, dtype=torch.int32), torch.zeros(0))
+        parts = [blobs(400), empty, blobs(100)]
+        for batch in (parts[:1], parts):
+            ijk = JaggedTensor([p[0] for p in batch])
+            grid = GridBatch.from_ijk(ijk, voxel_sizes=0.1, origins=0.0)
+            # Blobs are disjoint, so each voxel takes its own blob's distance.
+            field = torch.empty(grid.total_voxels)
+            field[grid.ijk_to_index(ijk, cumulative=True).jdata] = torch.cat([p[1] for p in batch])
+            field = grid.jagged_like(field)
 
             v_cpu, f_cpu, _ = grid.marching_cubes(field, 0.0)
-            grid_cuda = grid.to("cuda")
-            v_cuda, f_cuda, _ = grid_cuda.marching_cubes(field.to("cuda"), 0.0)
-            for i in range(len(batch)):
-                self.assertGreater(f_cpu[i].jdata.shape[0], 0)
+            v_cuda, f_cuda, _ = grid.to("cuda").marching_cubes(field.to("cuda"), 0.0)
+            for i, part in enumerate(batch):
+                self.assertEqual(f_cpu[i].jdata.shape[0] > 0, part[0].shape[0] > 0)
                 torch.testing.assert_close(v_cuda[i].jdata.cpu(), v_cpu[i].jdata, atol=1e-6, rtol=0)
                 self.assertTrue(torch.equal(f_cuda[i].jdata.cpu(), f_cpu[i].jdata), f"B={len(batch)} grid {i} faces")
 

@@ -34,6 +34,8 @@
 
 #include <cuda_runtime.h>
 
+#include <concepts>
+
 namespace fvdb {
 namespace detail {
 namespace ops {
@@ -59,6 +61,10 @@ constexpr int MCF_BATCH_SHIFT  = 2 * MCF_VID_BITS;
 constexpr int64_t MCF_BATCH_MAX = int64_t{1} << (63 - MCF_BATCH_SHIFT);
 constexpr int64_t MCF_VOXEL_MAX = int64_t{1} << MCF_VID_BITS;
 
+// SDF input types the kernels read; they compute in fp32 either way.
+template <typename T>
+concept McfInput = std::same_as<T, float> || std::same_as<T, at::Half>;
+
 __host__ __device__ __forceinline__ int64_t
 mcf_pack_key(int32_t batchIdx, int64_t vid0, int64_t vid1) {
     return (static_cast<int64_t>(batchIdx) << MCF_BATCH_SHIFT) |
@@ -79,7 +85,7 @@ mcf_pack_key(int32_t batchIdx, int64_t vid0, int64_t vid1) {
 // across dtypes.
 // -------------------------------------------------------------------------
 
-template <typename InputT>
+template <McfInput InputT>
 __device__ __forceinline__ void
 mcfClassifyVoxel(const fvdb::GridBatchData::Accessor &batchAcc,
                  JIdxType batchIdx,
@@ -136,7 +142,7 @@ mcfClassifyVoxel(const fvdb::GridBatchData::Accessor &batchAcc,
     nVerts[voxelIdx] = static_cast<uint8_t>(fvdb::detail::marchingCubesNumVertsTable[cubeType]);
 }
 
-template <typename InputT>
+template <McfInput InputT>
 __global__ void __launch_bounds__(::fvdb::_private::kVbmForEachBlockDim)
 mcfClassifyKernel(const detail::BatchVbm vbm,
                   const detail::BatchVbmLayout layout,
@@ -155,7 +161,7 @@ mcfClassifyKernel(const detail::BatchVbm vbm,
 // keys to `flatKeys[nTri*3]` instead of (batchIdx, vid0, vid1) triples.
 //
 // Templated on SDF input scalar type (float or at::Half) for the same
-// zero-copy fp16 reason as `mcfClassifyKernel`. Triangle positions are
+// zero-copy fp16 reason as `mcfClassifyVoxel`. Triangle positions are
 // still computed and stored in fp32 -- world coordinates can exceed
 // fp16's dynamic range in large reality-capture scenes, so keeping the
 // output at fp32 matches user expectations. The resulting `retVertices`
@@ -163,7 +169,7 @@ mcfClassifyKernel(const detail::BatchVbm vbm,
 // `marchingCubesFast` (a small tensor; far less than the SDF buffer).
 // -------------------------------------------------------------------------
 
-template <typename InputT>
+template <McfInput InputT>
 __global__ void
 mcfEmitCompactKernel(const detail::BatchVbm vbm,
                      const detail::BatchVbmLayout layout,
@@ -195,16 +201,17 @@ mcfEmitCompactKernel(const detail::BatchVbm vbm,
     uint32_t decodedGrid;
     nanovdb::Coord ijk;
     int64_t decodedIdx;
-    if (!::fvdb::_private::decodeBatchVbmVoxel(view,
-                                               layout,
-                                               layout.blockBase(g) +
-                                                   (i >> VbmCache::kLog2BlockWidth),
-                                               int(i & (VbmCache::kBlockWidth - 1)),
-                                               decodedGrid,
-                                               ijk,
-                                               decodedIdx)) {
-        return; // unreachable: every surface voxel is an active voxel of grid g
-    }
+    const bool decoded = ::fvdb::_private::decodeBatchVbmVoxel(view,
+                                                               layout,
+                                                               layout.blockBase(g) +
+                                                                   (i >> VbmCache::kLog2BlockWidth),
+                                                               int(i & (VbmCache::kBlockWidth - 1)),
+                                                               decodedGrid,
+                                                               ijk,
+                                                               decodedIdx);
+    // Every surface voxel is an active voxel of grid g, so the decode cannot fail; returning
+    // here instead would leave this thread's triangles and keys uninitialised.
+    CUDA_KERNEL_ASSERT(decoded && decodedGrid == g && decodedIdx == voxelIdx);
     const fvdb::GridBatchData::Accessor &batchAcc = layout.acc;
     const JIdxType batchIdx                       = JIdxType(decodedGrid);
 

@@ -19,7 +19,8 @@ namespace ops {
 ///
 /// This is the variant that `marchingCubes` dispatches to by default
 /// for CUDA inputs; `marchingCubesLegacy` is the fallback for
-/// unsupported dtype / device combinations.
+/// unsupported dtype / device combinations and for batches beyond the
+/// packed-key limits (8 grids, 2^30 voxels).
 ///
 /// The main differences vs `marchingCubesLegacy` are:
 ///
