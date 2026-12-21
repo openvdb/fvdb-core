@@ -25,7 +25,9 @@ marchingCubes(const GridBatchData &batchHdl, const JaggedTensor &field, double l
 /// the result with atomics (so the summation order, and with it the last bits of the result, varies
 /// between runs). The edge p_b - p_a is (ijk_b - ijk_a) * voxelSize, exact. Vertices the forward
 /// snapped to a voxel centre get no gradient. Edge keys must come from marchingCubes on
-/// @p batchHdl (device-side asserts check that their indices lie in their grid).
+/// @p batchHdl, and @p field and @p level must be the forward's: device-side asserts check that
+/// each key's indices lie in its grid, name the two ends of a cube edge, and (unless snapped)
+/// straddle the level.
 ///
 /// @param batchHdl      The grid batch marchingCubes ran on.
 /// @param field         The field marchingCubes ran on: one value per voxel of @p batchHdl, any

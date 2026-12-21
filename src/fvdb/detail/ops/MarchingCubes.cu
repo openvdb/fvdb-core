@@ -8,6 +8,7 @@
 #include <fvdb/detail/utils/MarchingCubesData.h>
 #include <fvdb/detail/utils/Utils.h>
 #include <fvdb/detail/utils/cuda/ForEachCUDA.cuh>
+#include <fvdb/detail/utils/cuda/GridDim.h>
 
 #include <nanovdb/tools/cuda/VoxelBlockManager.cuh>
 
@@ -403,7 +404,7 @@ MarchingCubes(const GridBatchData &batchHdl, const torch::Tensor &sdf, double le
     return {retVertices, retTriangles, retUniqueVertices};
 }
 
-constexpr int kBackwardBlockDim      = 256;
+constexpr int kBackwardBlockDim      = DEFAULT_BLOCK_DIM;
 constexpr int64_t kBackwardMaxBlocks = int64_t(1) << 16; // grid-stride beyond this
 
 /// One thread per vertex (grid-stride): the field gradient of the vertex its edge key names. The
@@ -434,7 +435,8 @@ marchingCubesBackwardKernel(const BatchVbm vbm,
         const int64_t bi = edgeKeys[3 * v + 0];
         const int64_t ia = edgeKeys[3 * v + 1];
         const int64_t ib = edgeKeys[3 * v + 2];
-        // Keys from marchingCubes always satisfy this; the op is public, so check before any read.
+        // Keys from marchingCubes always satisfy these asserts (here and below); the op is public,
+        // so check before any read.
         CUDA_KERNEL_ASSERT(bi >= 0 && bi < vbm.numGrids);
         CUDA_KERNEL_ASSERT(ia >= layout.voxelOffsets[bi] && ia < layout.voxelOffsets[bi + 1]);
         CUDA_KERNEL_ASSERT(ib >= layout.voxelOffsets[bi] && ib < layout.voxelOffsets[bi + 1]);
@@ -445,6 +447,9 @@ marchingCubesBackwardKernel(const BatchVbm vbm,
             std::abs(valA - valB) < kSnapEps) {
             continue; // sdfInterp snapped this vertex to a voxel centre
         }
+        // The forward emits only edges whose endpoints differ in sign; this also catches a level
+        // other than the forward's, including a non-finite one.
+        CUDA_KERNEL_ASSERT((valA < ScalarT(0)) != (valB < ScalarT(0)));
 
         const nanovdb::OnIndexGrid *grid = layout.acc.grid(bi);
         const int64_t voxelBase          = layout.voxelOffsets[bi];
@@ -467,7 +472,8 @@ marchingCubesBackwardKernel(const BatchVbm vbm,
             return grid->tree().template getFirstNode<0>()[leafIndex].offsetToGlobalCoord(
                 voxelOffset);
         };
-        const nanovdb::Coord edgeIjk  = coordOf(ib) - coordOf(ia);
+        const nanovdb::Coord edgeIjk = coordOf(ib) - coordOf(ia);
+        CUDA_KERNEL_ASSERT(abs(edgeIjk[0]) + abs(edgeIjk[1]) + abs(edgeIjk[2]) == 1); // a cube edge
         const nanovdb::Vec3d &voxSize = layout.acc.voxelSize(bi);
 
         AccT gDotEdge = 0;
@@ -550,8 +556,8 @@ marchingCubesBackward(const GridBatchData &batchHdl,
     if (numVertices > 0) {
         const BatchVbm &vbm         = batchHdl.vbm();
         const BatchVbmLayout layout = BatchVbmLayout::of(batchHdl);
-        const int64_t blocks        = std::min<int64_t>(
-            (numVertices + kBackwardBlockDim - 1) / kBackwardBlockDim, kBackwardMaxBlocks);
+        const int64_t blocks =
+            std::min<int64_t>(GET_BLOCKS(numVertices, kBackwardBlockDim), kBackwardMaxBlocks);
         const auto stream = at::cuda::getCurrentCUDAStream();
         AT_DISPATCH_V2(
             fieldFlat.scalar_type(),
