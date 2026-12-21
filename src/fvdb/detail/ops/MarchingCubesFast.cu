@@ -60,6 +60,10 @@ constexpr int MCF_BATCH_SHIFT  = 2 * MCF_VID_BITS;
 // keys are sorted as signed int64, and a negative key would sort first.
 constexpr int64_t MCF_BATCH_MAX = int64_t{1} << (63 - MCF_BATCH_SHIFT);
 constexpr int64_t MCF_VOXEL_MAX = int64_t{1} << MCF_VID_BITS;
+// MarchingCubesFast.h and the dispatcher comment in MarchingCubes.cu quote
+// these limits; update them together.
+static_assert(MCF_BATCH_MAX == 8 && MCF_VOXEL_MAX == (int64_t{1} << 30),
+              "update the limits quoted in MarchingCubesFast.h and MarchingCubes.cu");
 
 // SDF input types the kernels read; they compute in fp32 either way.
 template <typename T>
@@ -422,7 +426,7 @@ mcfEmitCompactKernel(const detail::BatchVbm vbm,
 // either float or at::Half -- see kernel-level docstrings for rationale).
 // -------------------------------------------------------------------------
 
-template <typename InputT>
+template <McfInput InputT>
 std::vector<JaggedTensor>
 marchingCubesFastImpl(const GridBatchData &batchHdl, const torch::Tensor &sdf, double level) {
     batchHdl.checkDevice(sdf);

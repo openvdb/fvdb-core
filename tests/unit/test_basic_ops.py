@@ -2359,7 +2359,8 @@ class TestBasicOps(unittest.TestCase):
 
         def blobs(count):
             leaves = torch.randint(-20, 20, (count, 3), generator=gen).unique(dim=0)
-            centre_offset = torch.where(torch.rand(leaves.shape[0], 1, generator=gen) < 0.25, straddle, inside)
+            # Every fourth blob straddles a leaf boundary.
+            centre_offset = torch.where((torch.arange(leaves.shape[0]) % 4 == 0)[:, None], straddle, inside)
             centres = leaves * leaf + centre_offset
             ijk = (centres[:, None, :] + offsets[None]).reshape(-1, 3).to(torch.int32)
             return ijk, blob_field.repeat(centres.shape[0])
