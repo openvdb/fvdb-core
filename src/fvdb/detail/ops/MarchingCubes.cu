@@ -1,15 +1,29 @@
 // Copyright Contributors to the OpenVDB Project
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <fvdb/detail/VbmCache.h>
 #include <fvdb/detail/ops/MarchingCubes.h>
 #include <fvdb/detail/utils/AccessorHelpers.cuh>
 #include <fvdb/detail/utils/ForEachCPU.h>
 #include <fvdb/detail/utils/MarchingCubesData.h>
 #include <fvdb/detail/utils/Utils.h>
 #include <fvdb/detail/utils/cuda/ForEachCUDA.cuh>
+#include <fvdb/detail/utils/cuda/GridDim.h>
 
+#include <nanovdb/tools/cuda/VoxelBlockManager.cuh>
+
+#include <ATen/Dispatch_v2.h>
+#include <ATen/cuda/Atomic.cuh>
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAMathCompat.h>
+#include <c10/util/Half.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <type_traits>
 
 namespace fvdb {
 namespace detail {
@@ -48,21 +62,26 @@ getCubeType(const ScalarT *sdfValues) {
     return cubeType;
 }
 
+// sdfInterp snaps a vertex to a voxel centre when an endpoint's field - level is within this of
+// zero (or the endpoint values are this close); the backward repeats the test. Mirrored in Python
+// as fvdb.functional._meshing._MC_SNAP_EPS.
+constexpr float kSnapEps = 1.0e-5f;
+
 template <typename ScalarT>
 __hostdev__ inline nanovdb::math::Vec4<ScalarT>
 sdfInterp(const nanovdb::math::Vec3<ScalarT> p1,
           const nanovdb::math::Vec3<ScalarT> p2,
           ScalarT valp1,
           ScalarT valp2) {
-    if (std::abs(0.0f - valp1) < 1.0e-5f) {
+    if (std::abs(0.0f - valp1) < kSnapEps) {
         return nanovdb::math::Vec4<ScalarT>(p1[0], p1[1], p1[2], 1.0);
     }
 
-    if (std::abs(0.0f - valp2) < 1.0e-5f) {
+    if (std::abs(0.0f - valp2) < kSnapEps) {
         return nanovdb::math::Vec4<ScalarT>(p2[0], p2[1], p2[2], 0.0);
     }
 
-    if (std::abs(valp1 - valp2) < 1.0e-5f) {
+    if (std::abs(valp1 - valp2) < kSnapEps) {
         return nanovdb::math::Vec4<ScalarT>(p1[0], p1[1], p1[2], 1.0);
     }
 
@@ -385,6 +404,92 @@ MarchingCubes(const GridBatchData &batchHdl, const torch::Tensor &sdf, double le
     return {retVertices, retTriangles, retUniqueVertices};
 }
 
+constexpr int kBackwardBlockDim      = DEFAULT_BLOCK_DIM;
+constexpr int64_t kBackwardMaxBlocks = int64_t(1) << 16; // grid-stride beyond this
+
+/// One thread per vertex (grid-stride): the field gradient of the vertex its edge key names. The
+/// vertex is v = p_a + t (p_b - p_a), t = f_a / (f_a - f_b), f = field - level, so
+///     dL/df_a = -f_b / (f_a - f_b)^2 <g, e>
+///     dL/df_b =  f_a / (f_a - f_b)^2 <g, e>
+/// with e = p_b - p_a = (ijk_b - ijk_a) * voxelSize, taken exactly from the integer coordinates
+/// (not as a difference of rounded world positions, which loses precision far from the origin).
+/// f and the snap tests repeat the forward's ScalarT arithmetic (meshingCubeCallback and
+/// sdfInterp), so a vertex the forward snapped to a voxel centre gets no gradient. The endpoints'
+/// coordinates come from the batch's VoxelBlockManagers, decoded in registers from the keys'
+/// batch-wide voxel indices, so no per-voxel coordinate array is materialised.
+template <typename ScalarT, typename AccT>
+    requires std::is_floating_point_v<AccT> &&
+             (std::is_floating_point_v<ScalarT> || std::is_same_v<ScalarT, c10::Half>)
+__global__ void __launch_bounds__(kBackwardBlockDim)
+marchingCubesBackwardKernel(const BatchVbm vbm,
+                            const BatchVbmLayout layout,
+                            const ScalarT *__restrict__ field,
+                            const int64_t *__restrict__ edgeKeys,
+                            const ScalarT *__restrict__ gradVertices,
+                            int64_t numVertices,
+                            ScalarT level,
+                            AccT *__restrict__ gradField) {
+    using VbmT = nanovdb::tools::cuda::VoxelBlockManager<VbmCache::kLog2BlockWidth>;
+    for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < numVertices;
+         v += int64_t(gridDim.x) * blockDim.x) {
+        const int64_t bi = edgeKeys[3 * v + 0];
+        const int64_t ia = edgeKeys[3 * v + 1];
+        const int64_t ib = edgeKeys[3 * v + 2];
+        // Keys from marchingCubes always satisfy these asserts (here and below); the op is public,
+        // so check before any read.
+        CUDA_KERNEL_ASSERT(bi >= 0 && bi < vbm.numGrids);
+        CUDA_KERNEL_ASSERT(ia >= layout.voxelOffsets[bi] && ia < layout.voxelOffsets[bi + 1]);
+        CUDA_KERNEL_ASSERT(ib >= layout.voxelOffsets[bi] && ib < layout.voxelOffsets[bi + 1]);
+
+        const ScalarT valA = field[ia] - level;
+        const ScalarT valB = field[ib] - level;
+        if (std::abs(0.0f - valA) < kSnapEps || std::abs(0.0f - valB) < kSnapEps ||
+            std::abs(valA - valB) < kSnapEps) {
+            continue; // sdfInterp snapped this vertex to a voxel centre
+        }
+        // The forward emits only edges whose endpoints differ in sign; this also catches a level
+        // other than the forward's, including a non-finite one.
+        CUDA_KERNEL_ASSERT((valA < ScalarT(0)) != (valB < ScalarT(0)));
+
+        const nanovdb::OnIndexGrid *grid = layout.acc.grid(bi);
+        const int64_t voxelBase          = layout.voxelOffsets[bi];
+        const uint64_t blockBase         = layout.blockBase(bi);
+        auto coordOf                     = [&](int64_t featureIdx) {
+            const uint64_t i  = uint64_t(featureIdx - voxelBase); // 0-based voxel in the grid
+            const uint64_t b  = i >> VbmCache::kLog2BlockWidth;
+            const uint64_t vb = blockBase + b;
+            uint32_t leafIndex;
+            uint16_t voxelOffset;
+            VbmT::decodeInverseMap(grid,
+                                   vbm.firstLeafID[vb],
+                                   vbm.jumpMap + vb * VbmCache::kJumpMapWordCount,
+                                   1 + b * VbmCache::kBlockWidth,
+                                   int(i & (VbmCache::kBlockWidth - 1)),
+                                   leafIndex,
+                                   voxelOffset);
+            // In range by the asserts above, as in DualContour's gatherFusedKernel
+            CUDA_KERNEL_ASSERT(leafIndex != VbmT::UnusedLeafIndex);
+            return grid->tree().template getFirstNode<0>()[leafIndex].offsetToGlobalCoord(
+                voxelOffset);
+        };
+        const nanovdb::Coord edgeIjk = coordOf(ib) - coordOf(ia);
+        CUDA_KERNEL_ASSERT(abs(edgeIjk[0]) + abs(edgeIjk[1]) + abs(edgeIjk[2]) == 1); // a cube edge
+        const nanovdb::Vec3d &voxSize = layout.acc.voxelSize(bi);
+
+        AccT gDotEdge = 0;
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+            gDotEdge += AccT(gradVertices[3 * v + d]) * (AccT(edgeIjk[d]) * AccT(voxSize[d]));
+        }
+        const AccT fa    = AccT(valA);
+        const AccT fb    = AccT(valB);
+        const AccT denom = fa - fb;
+        const AccT coef  = gDotEdge / (denom * denom);
+        gpuAtomicAddNoReturn(&gradField[ia], -fb * coef);
+        gpuAtomicAddNoReturn(&gradField[ib], fa * coef);
+    }
+}
+
 } // anonymous namespace
 
 std::vector<JaggedTensor>
@@ -410,6 +515,72 @@ marchingCubes(const GridBatchData &batchHdl, const JaggedTensor &field, double l
     batchHdl.checkDevice(field);
     return FVDB_DISPATCH_KERNEL_DEVICE(
         field.device(), [&]() { return MarchingCubes<DeviceTag>(batchHdl, fieldJdata, level); });
+}
+
+torch::Tensor
+marchingCubesBackward(const GridBatchData &batchHdl,
+                      const torch::Tensor &field,
+                      const torch::Tensor &edgeKeys,
+                      const torch::Tensor &gradVertices,
+                      double level) {
+    TORCH_CHECK(field.device().is_cuda(), "marching_cubes_backward requires a CUDA device");
+    batchHdl.checkDevice(field);
+    TORCH_CHECK_TYPE(field.scalar_type() == torch::kFloat16 ||
+                         field.scalar_type() == torch::kFloat32 ||
+                         field.scalar_type() == torch::kFloat64,
+                     "field must be float16, float32 or float64");
+    TORCH_CHECK_VALUE(field.numel() == batchHdl.totalVoxels(),
+                      "field must have one value per voxel of the grid batch");
+    TORCH_CHECK_VALUE(edgeKeys.dim() == 2 && edgeKeys.size(1) == 3 &&
+                          edgeKeys.scalar_type() == torch::kInt64,
+                      "edge keys must be an int64 tensor of shape (V, 3)");
+    TORCH_CHECK_VALUE(gradVertices.dim() == 2 && gradVertices.size(1) == 3 &&
+                          gradVertices.size(0) == edgeKeys.size(0),
+                      "vertex gradients must have shape (V, 3) matching the edge keys");
+    TORCH_CHECK_TYPE(gradVertices.scalar_type() == field.scalar_type(),
+                     "vertex gradients must have the field's dtype");
+    TORCH_CHECK_VALUE(edgeKeys.device() == field.device() &&
+                          gradVertices.device() == field.device(),
+                      "edge keys and vertex gradients must be on the field's device");
+
+    const c10::cuda::CUDAGuard deviceGuard(field.device());
+    const torch::Tensor fieldFlat = field.reshape({-1}).contiguous();
+    const torch::Tensor keys      = edgeKeys.contiguous();
+    const torch::Tensor grads     = gradVertices.contiguous();
+    const int64_t numVertices     = keys.size(0);
+    // Half accumulates in float32 (atomics on half are slow and lose precision), the others in
+    // their own type.
+    const auto accType =
+        field.scalar_type() == torch::kFloat16 ? torch::kFloat32 : field.scalar_type();
+    torch::Tensor gradField = torch::zeros({fieldFlat.size(0)}, field.options().dtype(accType));
+    if (numVertices > 0) {
+        const BatchVbm &vbm         = batchHdl.vbm();
+        const BatchVbmLayout layout = BatchVbmLayout::of(batchHdl);
+        const int64_t blocks =
+            std::min<int64_t>(GET_BLOCKS(numVertices, kBackwardBlockDim), kBackwardMaxBlocks);
+        const auto stream = at::cuda::getCurrentCUDAStream();
+        AT_DISPATCH_V2(
+            fieldFlat.scalar_type(),
+            "marchingCubesBackward",
+            AT_WRAP([&] {
+                using AccT =
+                    std::conditional_t<std::is_same_v<scalar_t, c10::Half>, float, scalar_t>;
+                marchingCubesBackwardKernel<scalar_t, AccT>
+                    <<<int(blocks), kBackwardBlockDim, 0, stream>>>(
+                        vbm,
+                        layout,
+                        fieldFlat.const_data_ptr<scalar_t>(),
+                        keys.const_data_ptr<int64_t>(),
+                        grads.const_data_ptr<scalar_t>(),
+                        numVertices,
+                        static_cast<scalar_t>(level),
+                        gradField.data_ptr<AccT>());
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            }),
+            AT_EXPAND(AT_FLOATING_TYPES),
+            c10::kHalf);
+    }
+    return gradField.to(field.scalar_type());
 }
 
 } // namespace ops

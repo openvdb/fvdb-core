@@ -1494,6 +1494,10 @@ class Grid:
                 voxel_b``). This can be used to map mesh vertices back to the
                 grid edges and voxels they originated from. ``batch_idx`` is
                 always ``0`` for a single grid.
+
+        Note:
+            ``vertices`` are differentiable with respect to ``field`` (with the mesh topology held
+            fixed); see :func:`fvdb.functional.marching_cubes_batch`.
         """
         from . import functional
 

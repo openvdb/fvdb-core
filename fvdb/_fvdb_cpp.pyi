@@ -1001,6 +1001,13 @@ def marching_cubes(
     field: JaggedTensor,
     level: float,
 ) -> list[JaggedTensor]: ...
+def marching_cubes_backward(
+    grid: GridBatchData,
+    field: torch.Tensor,
+    edge_keys: torch.Tensor,
+    grad_vertices: torch.Tensor,
+    level: float,
+) -> torch.Tensor: ...
 def dual_contour(
     grid: GridBatchData,
     field: JaggedTensor,
