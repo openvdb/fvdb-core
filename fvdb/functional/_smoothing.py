@@ -30,12 +30,15 @@ def _boundary_values(boundary_values: NumericMaxRank1 | None, grid_count: int) -
     Python numbers and NumPy values go to the host explicitly (not PyTorch's default device), as
     float64 so they are rounded once, to the field's dtype; the op validates them there without a
     device synchronization. A tensor keeps its device (a device tensor costs one synchronization to
-    validate)."""
+    validate). Boundary values get no gradient, so while grad mode is on a tensor that requires grad
+    (alone or inside a sequence) raises ``ValueError`` rather than having its gradient dropped."""
     if boundary_values is None:
         return None
+    if torch.is_grad_enabled():
+        items = boundary_values if isinstance(boundary_values, (list, tuple)) else (boundary_values,)
+        if any(isinstance(v, torch.Tensor) and v.requires_grad for v in items):
+            raise ValueError("boundary values get no gradient; pass values that do not require grad")
     if isinstance(boundary_values, torch.Tensor):
-        if boundary_values.requires_grad:
-            raise ValueError("boundary values get no gradient; pass a tensor that does not require grad")
         values = boundary_values
         if not values.is_floating_point():
             values = values.to(torch.float64)
@@ -144,7 +147,7 @@ def laplacian_smooth_batch(
           (with zero boundary values when boundary values were given, zero flux otherwise) and costs
           one forward call with no synchronization. The sign that selects ``-b`` or ``+b`` for an
           inactive face is piecewise constant, so it contributes no gradient. ``boundary_values``
-          get no gradient: a tensor that requires grad raises ``ValueError``.
+          get no gradient: while grad mode is on, a tensor that requires grad raises ``ValueError``.
         * Synchronization: none when ``field`` shares the grid's offsets and ``boundary_values`` are
           Python numbers or a host tensor. A field shares them when it is built with
           :meth:`~fvdb.GridBatch.jagged_like`, or comes from such a field: ``laplacian_smooth`` and

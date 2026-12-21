@@ -153,6 +153,15 @@ class LaplacianSmoothTests(unittest.TestCase):
         b = torch.tensor(self.bw, requires_grad=True)
         with self.assertRaises(ValueError):
             self.grid.laplacian_smooth(self.sdf, iterations=1, boundary_value=b)
+        gb = fvdb.GridBatch.from_points(fvdb.JaggedTensor([self._cube_points(h) for h in (6, 5)]), voxel_sizes=self.vx)
+        field = gb.jagged_like(torch.randn(gb.total_voxels, device=self.device))
+        with self.assertRaises(ValueError):
+            gb.laplacian_smooth(field, iterations=1, boundary_values=[b, 0.2])
+        # Under no_grad no gradient can be dropped, so it is accepted.
+        with torch.no_grad():
+            out = self.grid.laplacian_smooth(self.sdf, iterations=1, boundary_value=b)
+        expected = self.grid.laplacian_smooth(self.sdf, iterations=1, boundary_value=self.bw)
+        self.assertTrue(torch.equal(out, expected))
 
     def test_no_autograd_history_without_requires_grad(self):
         out = self.grid.laplacian_smooth(self.sdf, iterations=2)
@@ -206,7 +215,8 @@ class LaplacianSmoothTests(unittest.TestCase):
             torch.cuda.set_sync_debug_mode("default")
 
     def test_backward_needs_no_synchronization(self):
-        """The backward reuses the forward's offsets and passes host boundary values, so it adds no sync."""
+        """The backward wraps the gradient in the grid's own offsets and passes host boundary values, so it adds
+        no sync, even for a batch field with its own offsets (whose forward costs one)."""
         x = self.sdf.clone().requires_grad_(True)
         upstream = torch.randn_like(self.sdf)
         for b in (None, self.bw):  # warm up
@@ -219,6 +229,20 @@ class LaplacianSmoothTests(unittest.TestCase):
                 torch.autograd.grad(out, x, upstream)
         finally:
             torch.cuda.set_sync_debug_mode("default")
+
+        halves = [6, 5]
+        gb = fvdb.GridBatch.from_points(fvdb.JaggedTensor([self._cube_points(h) for h in halves]), voxel_sizes=self.vx)
+        own = [torch.randn(gb.num_voxels_at(i), device=self.device, requires_grad=True) for i in range(len(halves))]
+        field = fvdb.JaggedTensor(own)  # its own offsets tensor, not the grid's
+        for b in (None, [0.1, 0.2]):
+            out = gb.laplacian_smooth(field, 2, fvdb.SmoothingMode.TAUBIN, b)  # the forward may sync once
+            grad_out = torch.randn_like(out.jdata)
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                torch.autograd.grad(out.jdata, own, grad_out)
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
 
     def test_numeric_boundary_values_stay_on_the_host_under_a_cuda_default_device(self):
         """Python numbers take the sync-free host path even when PyTorch's default device is CUDA."""
