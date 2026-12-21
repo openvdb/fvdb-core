@@ -165,6 +165,8 @@ Grid Topology
 .. autofunction:: merged_grid_single
 .. autofunction:: pruned_grid_batch
 .. autofunction:: pruned_grid_single
+.. autofunction:: connected_components_batch
+.. autofunction:: connected_components_single
 .. autofunction:: clipped_grid_batch
 .. autofunction:: clipped_grid_single
 .. autofunction:: clip_batch
