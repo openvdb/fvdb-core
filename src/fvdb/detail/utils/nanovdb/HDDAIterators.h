@@ -263,8 +263,15 @@ template <typename AccT, typename ScalarT, bool LeafOnly> struct HDDAValueIterat
             // collapses to the original isActive check.
             const bool isLeaf = (static_cast<int>(dimActive.dim()) == 1);
             if ((!LeafOnly || isLeaf) && dimActive.active()) {
-                mData = {mHdda.voxel(), TimespanT(mHdda.time(), mHdda.next())};
+                const CoordT ijk     = mHdda.voxel();
+                const MathType enter = mHdda.time();
                 mHdda.step();
+                // The exit time is the post-step time, clamped to the ray end. Not HDDA::next():
+                // it reduces through fminf, which rounds a double ray's times to float, so a
+                // voxel's exit would differ from the next voxel's entry and callers that test
+                // contiguity by `t0 == previous t1` would never see two voxels as adjacent.
+                const MathType exit = nanovdb::math::Min(mHdda.time(), mHdda.maxTime());
+                mData               = {ijk, TimespanT(enter, exit)};
                 return true;
             }
         } while (mHdda.step());
