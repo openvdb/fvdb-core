@@ -1052,6 +1052,10 @@ class GridBatch:
                 are flat voxel indices of the two endpoint voxels (``voxel_a >= voxel_b``). This can be used to
                 map mesh vertices back to the grid edges and voxels they originated from.
 
+        Note:
+            ``vertex_positions`` are differentiable with respect to ``field`` (with the mesh topology
+            held fixed); see :func:`fvdb.functional.marching_cubes_batch`.
+
         .. seealso:: :meth:`Grid.marching_cubes`
         """
         from . import functional

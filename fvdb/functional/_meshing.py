@@ -17,9 +17,10 @@ if TYPE_CHECKING:
     from ..grid_batch import GridBatch
 
 
-# Values within this distance of the level snap a marching-cubes vertex to the voxel centre
-# (``vertexInterp`` in MarchingCubes.cu), so the snapped vertex does not move with the field.
-_MC_SNAP_EPS = 1.0e-5
+# ``sdfInterp`` in MarchingCubes.cu snaps a vertex to a voxel centre, where it does not move with the field, when
+# an endpoint value is within this distance of the level or the two endpoint values differ by less than it. The
+# kernel compares against the float32 literal ``1.0e-5f``, so this is that value, not exactly 1e-5.
+_MC_SNAP_EPS = float(torch.tensor(1.0e-5, dtype=torch.float32))
 
 
 class _MarchingCubesVerticesFn(torch.autograd.Function):
@@ -32,7 +33,9 @@ class _MarchingCubesVerticesFn(torch.autograd.Function):
         dv/df_a = -f_b / (f_a - f_b)^2 (p_b - p_a),    dv/df_b = f_a / (f_a - f_b)^2 (p_b - p_a),
 
     and ``p_b - p_a = (ijk_b - ijk_a) * voxel_size``. Vertices the kernel snapped to a voxel centre
-    get no gradient. The forward returns a copy of the kernel's vertices.
+    get no gradient. ``f`` is computed in the field's dtype, as the kernel does, so the snap tests agree
+    with it. The forward returns a copy of the kernel's vertices. The backward is built from
+    differentiable torch ops with a guarded denominator, so double backward is supported.
     """
 
     @staticmethod
@@ -45,14 +48,15 @@ class _MarchingCubesVerticesFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
         (grad_vertices,) = grad_outputs
-        if grad_vertices is None or not ctx.needs_input_grad[0]:
+        if not ctx.needs_input_grad[0]:
             return None, None, None, None, None
         field_data, edge_keys = ctx.saved_tensors
         compute_dtype = torch.promote_types(field_data.dtype, torch.float32)
         flat = field_data.reshape(-1)
         batch_idx, idx_a, idx_b = edge_keys[:, 0], edge_keys[:, 1], edge_keys[:, 2]
-        f_a = flat[idx_a].to(compute_dtype) - ctx.level
-        f_b = flat[idx_b].to(compute_dtype) - ctx.level
+        # The kernel subtracts the level in the field's dtype; do the same so the snap tests agree with it.
+        f_a = (flat[idx_a] - ctx.level).to(compute_dtype)
+        f_b = (flat[idx_b] - ctx.level).to(compute_dtype)
 
         ijk = _fvdb_cpp.active_grid_coords(ctx.grid_data).jdata
         voxel_sizes = ctx.grid_data.voxel_sizes.to(device=flat.device, dtype=compute_dtype)
@@ -61,7 +65,9 @@ class _MarchingCubesVerticesFn(torch.autograd.Function):
         denom = f_a - f_b
         snapped = (f_a.abs() < _MC_SNAP_EPS) | (f_b.abs() < _MC_SNAP_EPS) | (denom.abs() < _MC_SNAP_EPS)
         g_edge = (grad_vertices.to(compute_dtype) * edge).sum(dim=-1)
-        g_edge = torch.where(snapped, torch.zeros_like(g_edge), g_edge / (denom * denom))
+        # Guard the denominator, not just the result, so double backward through torch.where sees no inf/NaN.
+        safe_denom = torch.where(snapped, torch.ones_like(denom), denom)
+        g_edge = torch.where(snapped, torch.zeros_like(g_edge), g_edge / (safe_denom * safe_denom))
 
         grad_flat = torch.zeros(flat.shape, dtype=compute_dtype, device=flat.device)
         grad_flat.index_add_(0, idx_a, -f_b * g_edge)
@@ -108,11 +114,12 @@ def marching_cubes_batch(
 
     Note:
         ``vertices`` are differentiable with respect to ``field``. Each vertex is the linear
-        interpolation ``p_a + t (p_b - p_a)``, ``t = f_a / (f_a - f_b)`` with ``f = field - level``, between the voxel
-        centres of its edge key, and its gradient flows to ``f_a`` and ``f_b`` with the mesh topology
-        held fixed: a gradient step that changes the sign of a voxel changes the mesh, which the
-        gradient does not see. Vertices within ``1e-5`` of the level snap to a voxel centre and get
-        no gradient. ``level`` gets no gradient.
+        interpolation ``p_a + t (p_b - p_a)``, ``t = f_a / (f_a - f_b)`` with ``f = field - level``,
+        between the voxel centres of its edge key, and its gradient flows to ``f_a`` and ``f_b`` with
+        the mesh topology held fixed: a gradient step that changes the sign of a voxel changes the
+        mesh, which the gradient does not see. When the field at either endpoint voxel is within
+        ``1e-5`` of ``level``, or the two endpoint values differ by less than ``1e-5``, the kernel
+        snaps the vertex to a voxel centre and it gets no gradient. ``level`` gets no gradient.
 
     .. seealso:: :func:`marching_cubes_single`
     """

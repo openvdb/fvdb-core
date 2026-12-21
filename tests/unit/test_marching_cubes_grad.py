@@ -8,6 +8,7 @@ import unittest
 import torch
 
 import fvdb
+from fvdb.functional._meshing import _MC_SNAP_EPS
 
 _DEVICES = ["cuda", "cpu"] if torch.cuda.is_available() else ["cpu"]
 
@@ -15,7 +16,7 @@ _DEVICES = ["cuda", "cpu"] if torch.cuda.is_available() else ["cpu"]
 def _sphere_field(grid: fvdb.GridBatch, centre: float, radius: float) -> torch.Tensor:
     """Signed distance to a sphere at each voxel centre, pushed away from zero.
 
-    The offset keeps every value well clear of the kernel's 1e-5 snap threshold and of sign flips under
+    The offset keeps every value well clear of the kernel's snap threshold (``_MC_SNAP_EPS``) and of sign flips under
     finite differences, so the mesh topology is fixed around the evaluation point.
     """
     xyz = grid.voxel_to_world(grid.ijk.float()).jdata.double()
@@ -102,6 +103,25 @@ class MarchingCubesGradTests(unittest.TestCase):
 
                 self.assertGreater(fn(field).shape[0], 0)
                 self.assertTrue(torch.autograd.gradcheck(fn, (field,)))
+                self.assertTrue(torch.autograd.gradgradcheck(fn, (field,)))
+
+    def test_double_backward_finite_with_snapped_vertices(self):
+        grid = fvdb.Grid.from_dense([4, 4, 4], voxel_size=0.1, device=_DEVICES[0])
+        ijk = grid.ijk
+        field = torch.where(ijk[:, 0] < 2, -1.0, 1.0).double()
+        field[(ijk[:, 0] == 2) & (ijk[:, 1] == 1)] = 0.0  # snapped vertices
+        x = field.clone().requires_grad_(True)
+        v, _, _ = grid.marching_cubes(x, 0.0)
+        (g,) = torch.autograd.grad(v.sum(), x, create_graph=True)
+        (gg,) = torch.autograd.grad(g.square().sum(), x)
+        self.assertTrue(torch.isfinite(gg).all())
+
+    def test_snap_threshold_matches_kernel_literal(self):
+        # MarchingCubes.cu compares against the float32 literal 1.0e-5f; the public docstring names it.
+        self.assertEqual(_MC_SNAP_EPS, float(torch.tensor(1.0e-5, dtype=torch.float32)))
+        doc = fvdb.functional.marching_cubes_batch.__doc__
+        assert doc is not None
+        self.assertIn("``1e-5``", doc)
 
     def test_snapped_vertices_have_no_gradient(self):
         grid = fvdb.Grid.from_dense([4, 4, 4], voxel_size=0.1, device=_DEVICES[0])
