@@ -551,7 +551,9 @@ integrateShellKernel(const ScalarDataType truncationMargin,
         const ScalarType pixelDepth =
             ScalarType(depthImages[batchIdx][voxelPosScreenSpaceY][voxelPosScreenSpaceX]);
         const ScalarType zDiff = pixelDepth - voxelPosCamSpace3d[2];
-        if (zDiff <= -ScalarType(truncationMargin))
+        // Written as !(zDiff > -T), not zDiff <= -T, so a NaN depth pixel (a common "no data"
+        // marker) is skipped like a voxel behind the surface, as integrateTSDFKernel does.
+        if (!(zDiff > -ScalarType(truncationMargin)))
             continue;
 
         const ScalarType pixelWeight = [&]() {

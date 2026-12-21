@@ -3258,6 +3258,48 @@ class TestBasicOps(unittest.TestCase):
         self.assertAlmostEqual(tsdf_at(g_s, t_s, old_surface), 0.0, places=5)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_integrate_tsdf_frames_skips_nan_depth(self):
+        """
+        A NaN depth pixel means "no data", so it must leave the voxels it covers alone, exactly
+        like a pixel with zero weight, whether or not free space is carved.
+        """
+        import fvdb as fv
+
+        device = "cuda"
+        voxel_size = 0.05
+        trunc = 0.15
+        H, W = 32, 32
+        grid = fv.Grid.from_zero_voxels(device, voxel_size=voxel_size)
+        empty = torch.zeros(0, device=device)
+
+        K = torch.tensor([[16.0, 0.0, W / 2], [0.0, 16.0, H / 2], [0.0, 0.0, 1.0]], device=device)
+        K = K.unsqueeze(0).repeat(2, 1, 1)
+        E = torch.eye(4, device=device).unsqueeze(0).repeat(2, 1, 1)
+
+        # Frame 1 has no data on its left half: NaN depth in one run, zero weight in the other.
+        # NaN points and zero-weight points are both dropped before the shell is built, so both
+        # runs touch the same voxels, and the shell voxels at the hole's border project onto it.
+        depth_nan = torch.full((2, H, W), 0.5, device=device)
+        depth_nan[1, :, : W // 2] = float("nan")
+        weights_nan = torch.ones(2, H, W, device=device)
+        depth_masked = torch.full((2, H, W), 0.5, device=device)
+        weights_masked = torch.ones(2, H, W, device=device)
+        weights_masked[1, :, : W // 2] = 0.0
+
+        for carve in (True, False):
+            g_n, t_n, w_n = grid.integrate_tsdf_frames(
+                trunc, K, E, empty, empty.clone(), depth_nan, weight_images=weights_nan, carve_free_space=carve
+            )
+            g_m, t_m, w_m = grid.integrate_tsdf_frames(
+                trunc, K, E, empty, empty.clone(), depth_masked, weight_images=weights_masked, carve_free_space=carve
+            )
+            self.assertEqual(g_n.num_voxels, g_m.num_voxels, f"carve={carve}")
+            self.assertTrue(torch.equal(g_n.ijk, g_m.ijk), f"carve={carve}")
+            self.assertFalse(torch.isnan(t_n).any().item(), f"carve={carve}")
+            torch.testing.assert_close(t_n, t_m, atol=0, rtol=0, msg=f"carve={carve}: tsdf")
+            torch.testing.assert_close(w_n, w_m, atol=0, rtol=0, msg=f"carve={carve}: weights")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_integrate_tsdf_from_points_frames_matches_sequential(self):
         """
         ``Grid.integrate_tsdf_from_points_frames`` runs N LiDAR sweeps
