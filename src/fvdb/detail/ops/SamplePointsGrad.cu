@@ -47,8 +47,10 @@ contractChannels(const RowT &row, const WeightsT &weights, int64_t numChannels) 
 // contraction and three multiply-adds, and nothing per channel leaves registers.
 template <Stencil S,
           typename ScalarType,
-          template <typename T, int32_t D> typename JaggedAccessor,
-          template <typename T, int32_t D> typename TensorAccessor>
+          template <typename T, int32_t D>
+          typename JaggedAccessor,
+          template <typename T, int32_t D>
+          typename TensorAccessor>
 __hostdev__ void
 samplePointsGradCallback(int32_t bidx,
                          int32_t eidx,
