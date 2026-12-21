@@ -186,7 +186,8 @@ rayImplicitCallback(int32_t bidx,
 }
 
 template <torch::DeviceType DeviceTag, typename scalar_t, bool EpsZero, bool WithHits>
-    requires(std::is_floating_point_v<scalar_t> || std::is_same_v<scalar_t, c10::Half>)
+    requires(std::is_same_v<scalar_t, float> || std::is_same_v<scalar_t, double> ||
+             std::is_same_v<scalar_t, c10::Half>)
 void
 launchRayImplicit(const GridBatchData &batchHdl,
                   const JaggedTensor &rayO,

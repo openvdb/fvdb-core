@@ -220,12 +220,14 @@ def ray_implicit_intersection_batch(
         ray_origins (JaggedTensor): Ray origin positions, shape ``(B, -1, 3)``.
         ray_directions (JaggedTensor): Ray direction vectors, shape ``(B, -1, 3)``.
         grid_scalars (JaggedTensor): Per-voxel scalar values defining the implicit surface.
-        eps (float): Minimum length of a voxel's span along the ray; shorter spans are skipped,
-            and a hit right after a skipped voxel snaps to its voxel's entry time (no gradient).
-            Default ``0.0``.
+        eps (float): Minimum span ``t1 - t0`` of a voxel along the ray (in units of the ray
+            parameter); shorter spans are skipped. A hit whose previous valid voxel does not end
+            where the hit voxel begins snaps to the hit voxel's entry time (no gradient). Default
+            ``0.0``.
 
     Returns:
-        distances (JaggedTensor): Intersection distance per ray, or ``-1`` if no intersection.
+        distances (JaggedTensor): Intersection distance per ray, or ``-1`` if no intersection
+            (every ray, for a grid with no voxels).
 
     .. seealso:: :func:`ray_implicit_intersection_single`
     """
@@ -410,12 +412,14 @@ def ray_implicit_intersection_single(
         ray_origins (torch.Tensor): Ray origin positions, shape ``(N, 3)``.
         ray_directions (torch.Tensor): Ray direction vectors, shape ``(N, 3)``.
         grid_scalars (torch.Tensor): Per-voxel scalar values defining the implicit surface.
-        eps (float): Minimum length of a voxel's span along the ray; shorter spans are skipped,
-            and a hit right after a skipped voxel snaps to its voxel's entry time (no gradient).
-            Default ``0.0``.
+        eps (float): Minimum span ``t1 - t0`` of a voxel along the ray (in units of the ray
+            parameter); shorter spans are skipped. A hit whose previous valid voxel does not end
+            where the hit voxel begins snaps to the hit voxel's entry time (no gradient). Default
+            ``0.0``.
 
     Returns:
-        distances (torch.Tensor): Intersection distance per ray, or ``-1`` if no intersection.
+        distances (torch.Tensor): Intersection distance per ray, or ``-1`` if no intersection
+            (every ray, for a grid with no voxels).
 
     .. seealso:: :func:`ray_implicit_intersection_batch`
     """

@@ -1372,7 +1372,8 @@ class GridBatch:
             ray_origins (JaggedTensor): Ray origins in world space. Shape: ``(batch_size, num_rays_for_grid_b, 3)``.
             ray_directions (JaggedTensor): Ray directions (should be normalized). Shape: ``(batch_size, num_rays_for_grid_b, 3)``.
             grid_scalars (JaggedTensor): Scalar field values per voxel. Shape: ``(batch_size, total_voxels)``.
-            eps (float): Minimum length of a voxel's span along the ray; shorter spans are skipped.
+            eps (float): Minimum span ``t1 - t0`` of a voxel along the ray (in units of the ray
+                parameter); shorter spans are skipped.
 
         Returns:
             intersections (JaggedTensor): Intersection information for each ray.

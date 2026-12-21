@@ -36,6 +36,9 @@ _storeStreaming(T *ptr, const T value) {
                   std::is_same_v<T, unsigned int> || std::is_same_v<T, long long> ||
                   std::is_same_v<T, unsigned long long>) {
         __stwt(ptr, value);
+    } else if constexpr (std::is_integral_v<T> && sizeof(T) == sizeof(long long)) {
+        // int64_t is `long` on LP64, which __stwt has no overload for.
+        __stwt(reinterpret_cast<long long *>(ptr), static_cast<long long>(value));
     } else {
         *ptr = value;
     }
@@ -52,6 +55,9 @@ _storeStreamingPair(T *ptr, const T a, const T b) {
         __stwt(reinterpret_cast<float2 *>(ptr), make_float2(a, b));
     } else if constexpr (std::is_same_v<T, double>) {
         __stwt(reinterpret_cast<double2 *>(ptr), make_double2(a, b));
+    } else if constexpr (std::is_integral_v<T> && sizeof(T) == sizeof(long long)) {
+        __stwt(reinterpret_cast<longlong2 *>(ptr),
+               make_longlong2(static_cast<long long>(a), static_cast<long long>(b)));
     } else {
         _storeStreaming(ptr + 0, a);
         _storeStreaming(ptr + 1, b);
