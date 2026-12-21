@@ -124,11 +124,11 @@ class LaplacianSmoothTests(unittest.TestCase):
                         self.assertLess((grad - expected).abs().max().item(), 1e-12)
 
     def test_gradcheck(self):
-        # A small grid with inactive faces on every side, and a field kept away from zero so the
-        # finite differences never flip the sign that picks -b or +b.
-        grid = _dense_cube_grid(self.vx, half=3, device=self.device).pruned_grid(
-            torch.rand(343, device=self.device) < 0.7
-        )
+        # A small grid with inactive faces on every side. The input is kept away from zero so the finite
+        # differences do not flip the sign that picks -b or +b on the first pass; later passes read
+        # intermediate values, which the fixed seed (setUp) keeps the same from run to run.
+        dense = _dense_cube_grid(self.vx, half=3, device=self.device)
+        grid = dense.pruned_grid(torch.rand(dense.num_voxels, device=self.device) < 0.7)
         field = torch.randn(grid.num_voxels, 2, device=self.device, dtype=torch.float64)
         field = field + 0.1 * field.sign()
         for mode in (fvdb.SmoothingMode.MEAN_CURVATURE, fvdb.SmoothingMode.TAUBIN):
@@ -148,6 +148,11 @@ class LaplacianSmoothTests(unittest.TestCase):
         upstream = torch.randn_like(out)
         (grad,) = torch.autograd.grad(out, x, upstream)
         self.assertTrue(torch.equal(grad, upstream))
+
+    def test_rejects_boundary_values_that_require_grad(self):
+        b = torch.tensor(self.bw, requires_grad=True)
+        with self.assertRaises(ValueError):
+            self.grid.laplacian_smooth(self.sdf, iterations=1, boundary_value=b)
 
     def test_no_autograd_history_without_requires_grad(self):
         out = self.grid.laplacian_smooth(self.sdf, iterations=2)

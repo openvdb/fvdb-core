@@ -147,7 +147,9 @@ laplacianSmooth(const GridBatchData &batchHdl,
     torch::Tensor out         = torch::empty_like(input);
     const int64_t channels    = input.dim() == 2 ? input.size(1) : 1;
     if (numPasses == 0 || input.numel() == 0) {
-        out.copy_(input.detach()); // the op is not differentiable, so neither is its copy
+        // The op records no autograd history (the Python wrapper differentiates it), so
+        // neither does its copy.
+        out.copy_(input.detach());
         return field.jagged_like(out);
     }
 

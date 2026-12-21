@@ -34,6 +34,8 @@ def _boundary_values(boundary_values: NumericMaxRank1 | None, grid_count: int) -
     if boundary_values is None:
         return None
     if isinstance(boundary_values, torch.Tensor):
+        if boundary_values.requires_grad:
+            raise ValueError("boundary values get no gradient; pass a tensor that does not require grad")
         values = boundary_values
         if not values.is_floating_point():
             values = values.to(torch.float64)
@@ -47,20 +49,20 @@ def _boundary_values(boundary_values: NumericMaxRank1 | None, grid_count: int) -
 class _LaplacianSmoothFn(torch.autograd.Function):
     """Autograd wrapper for ``laplacian_smooth``.
 
-    Every pass is affine in the field: ``(1 - w) I + (w / 6) Adj`` over active face neighbours, plus a
-    constant for inactive faces. That constant is ``-/+b`` by the sign of the centre value with
-    boundary values (zero derivative almost everywhere), or the centre value itself without them (a
-    diagonal term). ``Adj`` is the symmetric active-face adjacency, and every pass of every mode is an
-    affine function of the same symmetric matrix, so the passes commute and the Jacobian is
-    symmetric. The backward is therefore the same smoothing applied to the gradient, with zero
-    boundary values when boundary values were given. It goes through this Function again, so double
+    Every pass is affine in the field: ``(1 - w) I + (w / 6) Adj`` over active face neighbours, plus,
+    for inactive faces, a constant ``-/+b`` picked by the sign of the centre value (with boundary
+    values; zero derivative almost everywhere) or the centre value itself (without them; a diagonal
+    term). ``Adj`` is the symmetric active-face adjacency, and every pass of every mode is an affine
+    function of the same symmetric matrix, so the passes commute and the Jacobian is symmetric. The
+    backward is therefore the same smoothing applied to the gradient: with zero boundary values when
+    boundary values were given, so inactive faces contribute nothing, and with zero flux again
+    otherwise, which reproduces the diagonal term. It goes through this Function again, so double
     backward works too.
     """
 
     @staticmethod
     def forward(ctx, data, grid_data, field_impl, iterations, cpp_mode, boundary):
         ctx.grid_data = grid_data
-        ctx.field_impl = field_impl
         ctx.iterations = iterations
         ctx.cpp_mode = cpp_mode
         ctx.boundary_shape = boundary.shape if boundary is not None else None
@@ -69,13 +71,19 @@ class _LaplacianSmoothFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
         (grad_output,) = grad_outputs
-        if grad_output is None or not ctx.needs_input_grad[0]:
+        if not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None
         grad_output = grad_output.contiguous()
-        # Inactive faces read a constant, so they contribute nothing to the adjoint: zero boundary values,
-        # on the host so the op validates them without a device synchronization.
-        zero_boundary = None if ctx.boundary_shape is None else torch.zeros(ctx.boundary_shape, dtype=torch.float64)
-        grad_impl = ctx.field_impl.jagged_like(grad_output)
+        # With boundary values, inactive faces read a constant -/+b and contribute nothing to the adjoint, so
+        # pass zeros, explicitly on the host so the op validates them without a device synchronization.
+        # Without them, passing None again reproduces the zero-flux diagonal term.
+        if ctx.boundary_shape is None:
+            zero_boundary = None
+        else:
+            zero_boundary = torch.zeros(ctx.boundary_shape, dtype=torch.float64, device="cpu")
+        # The forward checked that the field splits between grids as the grid does, so the grid's own
+        # offsets fit the gradient and take the op's no-sync path.
+        grad_impl = ctx.grid_data.jagged_like(grad_output)
         grad = _LaplacianSmoothFn.apply(
             grad_output, ctx.grid_data, grad_impl, ctx.iterations, ctx.cpp_mode, zero_boundary
         )
@@ -133,9 +141,10 @@ def laplacian_smooth_batch(
           rejected and spread to their face neighbours each pass. CUDA only.
         * Differentiable with respect to ``field``. The smoothing is affine in the field with a
           symmetric Jacobian, so the backward is the same smoothing applied to the incoming gradient
-          (with zero boundary values) and costs one forward call. The sign that selects ``-b`` or
-          ``+b`` for an inactive face is piecewise constant, so it contributes no gradient.
-          ``boundary_values`` gets no gradient.
+          (with zero boundary values when boundary values were given, zero flux otherwise) and costs
+          one forward call with no synchronization. The sign that selects ``-b`` or ``+b`` for an
+          inactive face is piecewise constant, so it contributes no gradient. ``boundary_values``
+          get no gradient: a tensor that requires grad raises ``ValueError``.
         * Synchronization: none when ``field`` shares the grid's offsets and ``boundary_values`` are
           Python numbers or a host tensor. A field shares them when it is built with
           :meth:`~fvdb.GridBatch.jagged_like`, or comes from such a field: ``laplacian_smooth`` and
