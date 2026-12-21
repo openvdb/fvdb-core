@@ -36,8 +36,14 @@ class _MarchingCubesVerticesFn(torch.autograd.Function):
 
     and ``p_b - p_a = (ijk_b - ijk_a) * voxel_size``. Vertices the kernel snapped to a voxel centre
     get no gradient. ``f`` is computed in the field's dtype, as the kernel does, so the snap tests agree
-    with it. The forward returns a copy of the kernel's vertices. The backward is built from
-    differentiable torch ops with a guarded denominator, so double backward is supported.
+    with it. The forward returns a copy of the kernel's vertices.
+
+    On CUDA the backward is one kernel (``marching_cubes_backward``) that decodes each vertex's
+    endpoint voxels through the grid's VoxelBlockManagers and adds into the field gradient with
+    atomics. The torch formulation below serves the CPU, deterministic mode (``index_add_`` is
+    deterministic there; the kernel's atomics are not) and double backward (``create_graph=True``,
+    when grad mode is on inside the backward): it is built from differentiable torch ops with a
+    guarded denominator.
     """
 
     @staticmethod
@@ -53,6 +59,11 @@ class _MarchingCubesVerticesFn(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None
         field_data, edge_keys = ctx.saved_tensors
+        if field_data.is_cuda and not torch.is_grad_enabled() and not torch.are_deterministic_algorithms_enabled():
+            grad = _fvdb_cpp.marching_cubes_backward(
+                ctx.grid_data, field_data, edge_keys, grad_vertices.contiguous(), ctx.level
+            )
+            return grad.reshape(field_data.shape), None, None, None, None
         compute_dtype = torch.promote_types(field_data.dtype, torch.float32)
         flat = field_data.reshape(-1)
         batch_idx, idx_a, idx_b = edge_keys[:, 0], edge_keys[:, 1], edge_keys[:, 2]

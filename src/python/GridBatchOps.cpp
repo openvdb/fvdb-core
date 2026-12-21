@@ -477,6 +477,14 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "marching_cubes", &ops::marchingCubes, py::arg("grid"), py::arg("field"), py::arg("level"));
 
+    m.def("marching_cubes_backward",
+          &ops::marchingCubesBackward,
+          py::arg("grid"),
+          py::arg("field"),
+          py::arg("edge_keys"),
+          py::arg("grad_vertices"),
+          py::arg("level"));
+
     m.def("dual_contour",
           &ops::dualContour,
           py::arg("grid"),

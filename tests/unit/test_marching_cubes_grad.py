@@ -4,10 +4,12 @@
 """Gradients of marching-cubes vertices with respect to the scalar field."""
 
 import unittest
+from unittest import mock
 
 import torch
 
 import fvdb
+from fvdb import _fvdb_cpp
 from fvdb.functional._meshing import _MC_SNAP_EPS
 
 _DEVICES = ["cuda", "cpu"] if torch.cuda.is_available() else ["cpu"]
@@ -159,6 +161,52 @@ class MarchingCubesGradTests(unittest.TestCase):
         upstream[snapped_vertex] = 1.0
         (grad,) = torch.autograd.grad(v, x, upstream)
         self.assertEqual(grad[on_level].abs().max().item(), 0.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "the backward kernel is CUDA only")
+    def test_cuda_kernel_matches_torch_path(self):
+        # Deterministic mode routes the backward through the torch formulation (index_add_) instead of
+        # the VoxelBlockManager kernel; both must give the same gradient. Cases: a batch with mixed voxel
+        # sizes, a sliced view of it (view-relative voxel offsets and VBMs), and a grid far from the
+        # origin, where an edge taken as a difference of rounded world positions would lose precision.
+        batch = self._batch("cuda")
+        far = fvdb.GridBatch.from_dense(
+            1, [10, 10, 10], voxel_sizes=0.01, origins=[1000.0, -500.0, 250.0], device="cuda"
+        )
+        far_centre = far.voxel_to_world(fvdb.JaggedTensor([torch.full((1, 3), 4.5, device="cuda")])).jdata
+        cases = {
+            "batch": (batch, self._batch_field(batch)),
+            "slice": (batch[1:], self._batch_field(batch)[batch.num_voxels_at(0) :]),
+            "far from origin": (far, _sphere_field(far, far_centre, 0.03)),
+        }
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+        for name, (grid, base) in cases.items():
+            for dtype, tol in ((torch.float64, 1e-12), (torch.float32, 1e-5), (torch.float16, 1e-2)):
+                for shape in ("flat", "column"):
+                    with self.subTest(case=name, dtype=dtype, shape=shape):
+                        field = base.to(dtype)
+                        if shape == "column":
+                            field = field[:, None]
+                        x = field.clone().requires_grad_(True)
+                        v, _, _ = grid.marching_cubes(grid.jagged_like(x), 0.01 * float(base.abs().max()))
+                        self.assertGreater(v.jdata.shape[0], 0)
+                        upstream = torch.randn_like(v.jdata)
+                        with mock.patch.object(
+                            _fvdb_cpp, "marching_cubes_backward", wraps=_fvdb_cpp.marching_cubes_backward
+                        ) as kernel:
+                            (kernel_grad,) = torch.autograd.grad(v.jdata, x, upstream, retain_graph=True)
+                            self.assertEqual(kernel.call_count, 1)
+                            torch.use_deterministic_algorithms(True, warn_only=True)
+                            try:
+                                (torch_grad,) = torch.autograd.grad(v.jdata, x, upstream)
+                            finally:
+                                torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+                            self.assertEqual(kernel.call_count, 1)  # the torch path did not call it
+                        self.assertEqual(kernel_grad.shape, field.shape)
+                        self.assertEqual(kernel_grad.dtype, dtype)
+                        scale = torch_grad.abs().max().item()
+                        self.assertGreater(scale, 0.0)
+                        self.assertLess((kernel_grad - torch_grad).abs().max().item() / scale, tol)
 
     def test_float32_field(self):
         grid = self._batch(_DEVICES[0])
