@@ -11,8 +11,8 @@
 #include <fvdb/detail/utils/cuda/ForEachPrivateUse1.cuh>
 
 #include <ATen/OpMathType.h>
-#include <c10/cuda/CUDAException.h>
 
+#include <concepts>
 #include <cstdint>
 
 namespace fvdb {
@@ -25,8 +25,9 @@ namespace samplepointsgrad {
 
 enum class Stencil { Trilinear, Bezier };
 
-// sum_c weights[c] * gridData[index][c], in MathType.
+// sum_c weights[c] * row[c], accumulated in MathType.
 template <typename MathType, typename RowT, typename WeightsT>
+    requires std::floating_point<MathType>
 __hostdev__ inline MathType
 contractChannels(const RowT &row, const WeightsT &weights, int64_t numChannels) {
     MathType acc = MathType(0);
@@ -158,6 +159,8 @@ samplePointsGrad(const GridBatchData &batchHdl,
     batchHdl.checkDevice(gridData);
     batchHdl.checkDevice(pointWeights);
     points.check_valid();
+    TORCH_CHECK_VALUE(points.num_outer_lists() == batchHdl.batchSize(),
+                      "points must have one list per grid in the batch");
     TORCH_CHECK_TYPE(points.is_floating_point(), "points must have a floating point type");
     TORCH_CHECK_TYPE(points.dtype() == gridData.dtype() && points.dtype() == pointWeights.dtype(),
                      "points, data and point weights must have the same type");
@@ -169,9 +172,8 @@ samplePointsGrad(const GridBatchData &batchHdl,
                           pointWeights.size(0) == points.rsize(0) &&
                           pointWeights.sizes().slice(1) == gridData.sizes().slice(1),
                       "point weights must have shape [B*M, *] with the data's trailing shape");
-    if (points.rsize(0) == 0) {
-        return torch::zeros({0, 3}, points.jdata().options().requires_grad(false));
-    }
+    TORCH_CHECK(points.numel() > 0, "Empty tensor (points)");
+    TORCH_CHECK(gridData.numel() > 0, "Empty tensor (data)");
     return FVDB_DISPATCH_KERNEL(points.device(), [&]() {
         return AT_DISPATCH_V2(points.scalar_type(),
                               "samplePointsGrad",

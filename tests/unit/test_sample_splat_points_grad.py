@@ -10,6 +10,7 @@ from parameterized import parameterized
 
 import fvdb
 import fvdb.functional as F
+from fvdb import _fvdb_cpp
 
 _DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 _STENCILS = ["trilinear", "bezier"]
@@ -210,6 +211,20 @@ class TestSampleSplatPointsGrad(unittest.TestCase):
         (rd,) = torch.autograd.grad(_reference_sample(grid, pts, ref_data, stencil).sum(), ref_data)
         torch.testing.assert_close(gd, rd, rtol=1e-10, atol=1e-10)
 
+    @parameterized.expand([(d, s) for d in _DEVICES for s in _STENCILS])
+    def test_data_only_graph_saves_nothing(self, device, stencil):
+        # Without point gradients nothing is saved, so the output can be reused after a backward
+        # that did not retain the graph (as before points were differentiable).
+        grid = _grid(device)
+        pts = _points(grid, 50, seed=16)
+        data = torch.randn(grid.num_voxels, 2, dtype=torch.float64, device=device, requires_grad=True)
+        out = _SAMPLE[stencil](grid, pts, data)
+        splat = _SPLAT[stencil](grid, pts, data[:50])
+        out.sum().backward()
+        out.sum().backward()
+        splat.sum().backward()
+        splat.sum().backward()
+
     @parameterized.expand(_DEVICES)
     def test_grid_methods_propagate_point_gradient(self, device):
         grid = _grid(device)
@@ -224,6 +239,32 @@ class TestSampleSplatPointsGrad(unittest.TestCase):
             self.assertTrue(out.requires_grad)
             (gp,) = torch.autograd.grad(out.sum(), pts)
             self.assertTrue(bool(gp.abs().sum() > 0))
+
+    @parameterized.expand([(d, s) for d in _DEVICES for s in _STENCILS])
+    def test_second_backward_raises(self, device, stencil):
+        # e.g. an eikonal penalty on the point gradient of a sampled SDF: raise, not drop the term
+        grid = _grid(device)
+        pts = _points(grid, 20, seed=14).requires_grad_()
+        data = torch.randn(grid.num_voxels, 1, dtype=torch.float64, device=device)
+        for out in (_SAMPLE[stencil](grid, pts, data), _SPLAT[stencil](grid, pts, data[:20].clone())):
+            (gp,) = torch.autograd.grad(out.sum(), pts, create_graph=True)
+            torch.testing.assert_close(gp, torch.autograd.grad(out.sum(), pts, retain_graph=True)[0])
+            with self.assertRaisesRegex(RuntimeError, "second derivatives are not supported"):
+                ((gp.norm(dim=-1) - 1) ** 2).sum().backward()
+        # create_graph alone (no second backward through these gradients) still works
+        out = _SAMPLE[stencil](grid, pts, data.clone().requires_grad_())
+        torch.autograd.grad(out.sum(), pts, create_graph=True)
+
+    @parameterized.expand(_DEVICES)
+    def test_points_grad_op_checks_list_count(self, device):
+        grid = _grid(device)
+        pts = _points(grid, 10, seed=15)
+        data = torch.randn(grid.num_voxels, 2, dtype=torch.float64, device=device)
+        weights = torch.randn(10, 2, dtype=torch.float64, device=device)
+        two_lists = fvdb.JaggedTensor([pts[:5], pts[5:]])
+        for op in (_fvdb_cpp.sample_trilinear_points_grad, _fvdb_cpp.sample_bezier_points_grad):
+            with self.assertRaisesRegex(ValueError, "one list per grid"):
+                op(grid.data, two_lists._impl, data, weights)
 
     @parameterized.expand(_DEVICES)
     def test_sample_nearest_points_get_no_gradient(self, device):
