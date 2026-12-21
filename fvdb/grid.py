@@ -1253,8 +1253,9 @@ class Grid:
             ray_origins (torch.Tensor): Ray origins of shape ``(N, 3)``.
             ray_directions (torch.Tensor): Ray directions of shape ``(N, 3)``.
             grid_scalars (torch.Tensor): Scalar field of shape
-                ``(num_voxels, 1)``.
-            eps (float): Epsilon for numerical stability.
+                ``(num_voxels,)``.
+            eps (float): Minimum length of a voxel's span along the ray; shorter spans are
+                skipped.
 
         Returns:
             intersection_distances (torch.Tensor): Distance along each ray,

@@ -167,9 +167,36 @@ class TestRayImplicitIntersectionGrad(unittest.TestCase):
             t = F.ray_implicit_intersection_single(grid, o, d, s)
             self.assertFalse(t.requires_grad)
             self.assertEqual(with_hits.call_count, 0)
-            t_grad = F.ray_implicit_intersection_single(grid, o, d, s.clone().requires_grad_())
+            trainable = s.clone().requires_grad_()
+            with torch.no_grad():  # evaluation with trainable scalars records no hits either
+                t_eval = F.ray_implicit_intersection_single(grid, o, d, trainable)
+            self.assertEqual(with_hits.call_count, 0)
+            t_grad = F.ray_implicit_intersection_single(grid, o, d, trainable)
             self.assertEqual(with_hits.call_count, 1)
         torch.testing.assert_close(t, t_grad.detach())
+        torch.testing.assert_close(t, t_eval)
+
+    @parameterized.expand(_DEVICES)
+    def test_empty_grid_backward(self, device):
+        grid = fvdb.Grid.from_zero_voxels(device=device)
+        s = torch.zeros(0, dtype=torch.float64, device=device, requires_grad=True)
+        o = torch.zeros(3, 3, dtype=torch.float64, device=device)
+        d = torch.tensor([[1.0, 0.0, 0.0]] * 3, dtype=torch.float64, device=device)
+        t = F.ray_implicit_intersection_single(grid, o, d, s)
+        self.assertEqual(t.tolist(), [-1.0, -1.0, -1.0])
+        (g,) = torch.autograd.grad(t.sum(), s)
+        self.assertEqual(g.shape, (0,))
+
+    @parameterized.expand(_DEVICES)
+    def test_batch_size_mismatch_raises(self, device):
+        grid = _dense_grid(device)
+        batch = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([grid.ijk, grid.ijk]), voxel_sizes=0.1)
+        o, d = _rays(grid, 4, seed=8)
+        s = torch.cat([_sphere(grid, 0.42)] * 2)
+        with self.assertRaises(ValueError):
+            F.ray_implicit_intersection_batch(
+                batch, fvdb.JaggedTensor([o, o, o]), fvdb.JaggedTensor([d, d, d]), batch.jagged_like(s)
+            )
 
     @parameterized.expand(_DEVICES)
     def test_grid_methods_propagate_gradient(self, device):

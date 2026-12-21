@@ -33,6 +33,8 @@ def _hit_time_scalar_grad(
     snapped to bracket-entry time) contribute nothing; they are masked, not filtered, so the
     backward never synchronizes with the device.
     """
+    if scalars.shape[0] == 0:  # empty grid: every index is -1 and there is nothing to gather
+        return torch.zeros_like(scalars)
     compute = hit_times.dtype  # the kernel's opmath type: float32 for half rays
     valid = hit_indices[:, 0] >= 0
     index = hit_indices.clamp(min=0)
@@ -41,8 +43,8 @@ def _hit_time_scalar_grad(
     t_prev, t_cur = hit_times.unbind(-1)
     denom = torch.where(valid, s_cur - s_prev, torch.ones_like(s_cur))
     scale = torch.where(valid, grad_times.to(compute) * (t_prev - t_cur) / (denom * denom), torch.zeros_like(s_cur))
-    # In place on one fresh buffer, so the backward holds a single grid-sized tensor; autograd
-    # still tracks it for double backward.
+    # In place on one fresh accumulator, so the backward holds one grid-sized tensor (plus an
+    # opmath copy of the scalars for half); autograd still tracks it for double backward.
     grad = torch.zeros_like(s)
     grad.index_add_(0, index[:, 0], scale * s_cur)
     grad.index_add_(0, index[:, 1], -scale * s_prev)
@@ -52,13 +54,10 @@ def _hit_time_scalar_grad(
 class _RayImplicitIntersectionFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, scalars, grid_data, origins_impl, directions_impl, scalars_impl, eps):
-        if ctx.needs_input_grad[0]:
-            times, hit_indices, hit_times = _fvdb_cpp.ray_implicit_intersection_with_hits(
-                grid_data, origins_impl, directions_impl, scalars_impl, eps
-            )
-            ctx.save_for_backward(scalars, hit_indices, hit_times)
-        else:
-            times = _fvdb_cpp.ray_implicit_intersection(grid_data, origins_impl, directions_impl, scalars_impl, eps)
+        times, hit_indices, hit_times = _fvdb_cpp.ray_implicit_intersection_with_hits(
+            grid_data, origins_impl, directions_impl, scalars_impl, eps
+        )
+        ctx.save_for_backward(scalars, hit_indices, hit_times)
         return times.jdata
 
     @staticmethod
@@ -67,6 +66,21 @@ class _RayImplicitIntersectionFn(torch.autograd.Function):
         assert grad_times is not None  # grads are materialized (the default)
         scalars, hit_indices, hit_times = ctx.saved_tensors
         return _hit_time_scalar_grad(scalars, hit_indices, hit_times, grad_times), None, None, None, None, None
+
+
+def _ray_implicit_times(scalars, grid_data, origins_impl, directions_impl, scalars_impl, eps) -> torch.Tensor:
+    """Hit times, through the autograd Function only when a gradient w.r.t. the scalars is wanted.
+
+    The choice is made here because inside ``forward`` grad mode is always off and
+    ``ctx.needs_input_grad`` ignores ``torch.no_grad()``: deciding there would record hits (and save
+    them) on every evaluation call with trainable scalars.
+    """
+    if torch.is_grad_enabled() and scalars.requires_grad:
+        return cast(
+            torch.Tensor,
+            _RayImplicitIntersectionFn.apply(scalars, grid_data, origins_impl, directions_impl, scalars_impl, eps),
+        )
+    return _fvdb_cpp.ray_implicit_intersection(grid_data, origins_impl, directions_impl, scalars_impl, eps).jdata
 
 
 # ---------------------------------------------------------------------------
@@ -206,17 +220,19 @@ def ray_implicit_intersection_batch(
         ray_origins (JaggedTensor): Ray origin positions, shape ``(B, -1, 3)``.
         ray_directions (JaggedTensor): Ray direction vectors, shape ``(B, -1, 3)``.
         grid_scalars (JaggedTensor): Per-voxel scalar values defining the implicit surface.
-        eps (float): Small offset to avoid self-intersection. Default ``0.0``.
+        eps (float): Minimum length of a voxel's span along the ray; shorter spans are skipped,
+            and a hit right after a skipped voxel snaps to its voxel's entry time (no gradient).
+            Default ``0.0``.
 
     Returns:
         distances (JaggedTensor): Intersection distance per ray, or ``-1`` if no intersection.
 
     .. seealso:: :func:`ray_implicit_intersection_single`
     """
-    times = _RayImplicitIntersectionFn.apply(
+    times = _ray_implicit_times(
         grid_scalars.jdata, grid.data, ray_origins._impl, ray_directions._impl, grid_scalars._impl, eps
     )
-    return ray_origins.jagged_like(cast(torch.Tensor, times))
+    return ray_origins.jagged_like(times)
 
 
 def rays_intersect_voxels_batch(
@@ -394,7 +410,9 @@ def ray_implicit_intersection_single(
         ray_origins (torch.Tensor): Ray origin positions, shape ``(N, 3)``.
         ray_directions (torch.Tensor): Ray direction vectors, shape ``(N, 3)``.
         grid_scalars (torch.Tensor): Per-voxel scalar values defining the implicit surface.
-        eps (float): Small offset to avoid self-intersection. Default ``0.0``.
+        eps (float): Minimum length of a voxel's span along the ray; shorter spans are skipped,
+            and a hit right after a skipped voxel snaps to its voxel's entry time (no gradient).
+            Default ``0.0``.
 
     Returns:
         distances (torch.Tensor): Intersection distance per ray, or ``-1`` if no intersection.
@@ -404,10 +422,7 @@ def ray_implicit_intersection_single(
     origins_jt = JaggedTensor(ray_origins)
     directions_jt = JaggedTensor(ray_directions)
     scalars_jt = JaggedTensor(grid_scalars)
-    times = _RayImplicitIntersectionFn.apply(
-        grid_scalars, grid.data, origins_jt._impl, directions_jt._impl, scalars_jt._impl, eps
-    )
-    return cast(torch.Tensor, times)
+    return _ray_implicit_times(grid_scalars, grid.data, origins_jt._impl, directions_jt._impl, scalars_jt._impl, eps)
 
 
 def rays_intersect_voxels_single(

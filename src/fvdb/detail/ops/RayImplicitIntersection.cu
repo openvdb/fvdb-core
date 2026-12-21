@@ -10,6 +10,7 @@
 
 #include <ATen/OpMathType.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/util/Half.h>
 
 #include <tuple>
 #include <type_traits>
@@ -62,15 +63,15 @@ sgn(const T &val) {
 //
 // Performance notes:
 //
-//  - All output writes go through `_storeStreaming` (`__stwt`, `.CS` in SASS) so the write-once
-//    `outTimes` line never gets promoted into L1 and evicts the active-mask leaf data we are
-//    walking.
+//  - All output writes go through `_storeStreaming` / `_storeStreamingPair` (`__stwt`, `.CS` in
+//    SASS) so the write-once output lines never get promoted into L1 and evict the active-mask
+//    leaf data we are walking.
 //  - `gridScalars` is read through the read-only data cache via `_loadReadOnly` (`__ldg`, `.NC`
 //    in SASS) so the side-buffer SDF data shares cache capacity instead of contending with the
 //    leaf accessor.
 //  - Time / scalar arithmetic is done in `MathType = at::opmath_type<ScalarT>` so `c10::Half`
 //    rays get fp32-precision interpolation; we cast back to `ScalarT` only at the streaming-store
-//    boundary.
+//    boundary (the autograd hit times stay in `MathType`).
 //  - `EpsZero` is a compile-time flag dispatched from the launcher when `eps == 0`, eliding the
 //    `if (deltaT < eps) continue;` branch which is the overwhelmingly common case.
 //  - `WithHits` (the autograd path) also records, for a contiguous hit, the batch-wide indices and
@@ -160,10 +161,8 @@ rayImplicitCallback(int32_t bidx,
             _storeStreaming(&outTimes[eidx], static_cast<ScalarT>(hitTime));
             if constexpr (WithHits) {
                 if (contiguous) {
-                    outHitIndices[eidx][0] = lastIndex;
-                    outHitIndices[eidx][1] = voxelIndex;
-                    outHitTimes[eidx][0]   = lastTime;
-                    outHitTimes[eidx][1]   = voxelTime;
+                    _storeStreamingPair(&outHitIndices[eidx][0], lastIndex, voxelIndex);
+                    _storeStreamingPair(&outHitTimes[eidx][0], lastTime, voxelTime);
                 }
             }
             found = true;
@@ -187,6 +186,7 @@ rayImplicitCallback(int32_t bidx,
 }
 
 template <torch::DeviceType DeviceTag, typename scalar_t, bool EpsZero, bool WithHits>
+    requires(std::is_floating_point_v<scalar_t> || std::is_same_v<scalar_t, c10::Half>)
 void
 launchRayImplicit(const GridBatchData &batchHdl,
                   const JaggedTensor &rayO,
@@ -249,6 +249,10 @@ RayImplicitIntersection(const GridBatchData &batchHdl,
     batchHdl.checkDevice(rayO);
     batchHdl.checkDevice(rayD);
     batchHdl.checkDevice(gridScalars);
+    TORCH_CHECK_VALUE(batchHdl.batchSize() == rayO.num_outer_lists(),
+                      "ray_origins must have the same batch size as the grid batch");
+    TORCH_CHECK_VALUE(batchHdl.batchSize() == rayD.num_outer_lists(),
+                      "ray_directions must have the same batch size as the grid batch");
     TORCH_CHECK_TYPE(rayO.is_floating_point(), "ray_origins must have a floating point type");
     TORCH_CHECK_TYPE(rayD.is_floating_point(), "ray_directions must have a floating point type");
     TORCH_CHECK_TYPE(gridScalars.is_floating_point(),
