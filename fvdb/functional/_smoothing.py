@@ -74,6 +74,7 @@ class _LaplacianSmoothFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
         (grad_output,) = grad_outputs
+        assert grad_output is not None  # grads are materialized (the default)
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None
         grad_output = grad_output.contiguous()
