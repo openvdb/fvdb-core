@@ -270,11 +270,31 @@ class TestSampleSplatPointsGrad(unittest.TestCase):
         (gd,) = torch.autograd.grad(_SAMPLE[stencil](grid, pts, data).sum(), data, create_graph=True)
         (second,) = torch.autograd.grad((gd**2).sum(), data, allow_unused=True)
         self.assertIsNone(second)
+        # The data gradient depends on the points.
+        with self.assertRaisesRegex(RuntimeError, "second derivatives are not supported"):
+            torch.autograd.grad(gd.sum(), pts)
         # Data-only graph with an incoming gradient that depends on the data: raise.
         out = _SAMPLE[stencil](grid, pts.detach(), data)
         (gd,) = torch.autograd.grad((out**2).sum(), data, create_graph=True)
         with self.assertRaisesRegex(RuntimeError, "second derivatives are not supported"):
             gd.sum().backward()
+
+    @parameterized.expand([(d, s) for d in _DEVICES for s in _STENCILS])
+    def test_second_order_through_splat_data(self, device, stencil):
+        grid = _grid(device)
+        pts = _points(grid, 20, seed=18).requires_grad_()
+        pdata = torch.randn(20, 1, dtype=torch.float64, device=device, requires_grad=True)
+        # The point gradient contracts the point data: raise.
+        (gp,) = torch.autograd.grad(_SPLAT[stencil](grid, pts, pdata).sum(), pts, create_graph=True)
+        with self.assertRaisesRegex(RuntimeError, "second derivatives are not supported"):
+            torch.autograd.grad(((gp.norm(dim=-1) - 1) ** 2).sum(), pdata)
+        # The point-data gradient does not depend on the point data (zero, no raise) but does depend
+        # on the points (raise).
+        (gd,) = torch.autograd.grad(_SPLAT[stencil](grid, pts, pdata).sum(), pdata, create_graph=True)
+        (second,) = torch.autograd.grad((gd**2).sum(), pdata, allow_unused=True, retain_graph=True)
+        self.assertIsNone(second)
+        with self.assertRaisesRegex(RuntimeError, "second derivatives are not supported"):
+            torch.autograd.grad(gd.sum(), pts)
 
     @parameterized.expand(_DEVICES)
     def test_points_grad_op_checks_list_count(self, device):
@@ -288,6 +308,25 @@ class TestSampleSplatPointsGrad(unittest.TestCase):
             for op in (_fvdb_cpp.sample_trilinear_points_grad, _fvdb_cpp.sample_bezier_points_grad):
                 with self.assertRaisesRegex(ValueError, "more tensors than the grid batch has grids"):
                     op(grid.data, jt._impl, data, weights)
+
+    @parameterized.expand(_DEVICES)
+    def test_forwards_check_tensor_count(self, device):
+        grid = _grid(device)
+        pts = _points(grid, 10, seed=19)
+        data = torch.randn(grid.num_voxels, 2, dtype=torch.float64, device=device)
+        pdata = torch.randn(10, 2, dtype=torch.float64, device=device)
+        jt = fvdb.JaggedTensor([[pts[:5], pts[5:]]])  # two tensors, one grid
+        for op, arg in (
+            (_fvdb_cpp.sample_trilinear, data),
+            (_fvdb_cpp.sample_bezier, data),
+            (_fvdb_cpp.sample_trilinear_with_grad, data),
+            (_fvdb_cpp.sample_bezier_with_grad, data),
+            (_fvdb_cpp.sample_nearest, data),
+            (_fvdb_cpp.splat_trilinear, pdata),
+            (_fvdb_cpp.splat_bezier, pdata),
+        ):
+            with self.assertRaisesRegex(ValueError, "more tensors than the grid batch has grids"):
+                op(grid.data, jt._impl, arg)
 
     @parameterized.expand(_DEVICES)
     def test_sample_nearest_points_get_no_gradient(self, device):

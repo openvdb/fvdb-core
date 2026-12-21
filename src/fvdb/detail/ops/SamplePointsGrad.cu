@@ -163,8 +163,8 @@ samplePointsGrad(const GridBatchData &batchHdl,
     batchHdl.checkDevice(gridData);
     batchHdl.checkDevice(pointWeights);
     points.check_valid();
-    // The kernel reads grid jidx[p], the point's tensor index: keep it inside the batch. (The
-    // sample and splat forwards do not check this; any points they handled pass.)
+    // The kernel reads grid jidx[p], the point's tensor index: keep it inside the batch (the sample
+    // and splat forwards check the same).
     TORCH_CHECK_VALUE(points.num_tensors() <= batchHdl.batchSize(),
                       "points have more tensors than the grid batch has grids");
     TORCH_CHECK_TYPE(points.is_floating_point(), "points must have a floating point type");

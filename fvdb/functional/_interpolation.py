@@ -27,12 +27,14 @@ if TYPE_CHECKING:
 # sum_c point_weights[p, c] * s_c(x_p), where s interpolates per-voxel ``data``. For sample, data
 # is the voxel data and the point weights the gradient of the samples; for splat, data is the
 # gradient of the splatted grid and the point weights the splatted point data. Each Function keeps
-# that data and the points only when the points require grad.
+# its own operand (voxel_data for sample, points_data for splat) and the points only when the
+# points require grad.
 #
 # The backwards have no backward of their own. With ``create_graph``, each gradient that depends on
 # something requiring grad is passed through _SecondDerivativeUnsupported, so differentiating it
-# again raises instead of silently dropping the second-order terms. The data gradient depends on
-# the incoming gradient and the points; the point gradient also on the data it contracts.
+# with respect to anything it depends on raises instead of silently dropping the second-order
+# terms. Both gradients depend on the incoming gradient and the points; the point gradient also on
+# the Function's own operand (voxel_data for sample, points_data for splat).
 
 
 class _SecondDerivativeUnsupported(torch.autograd.Function):
@@ -298,9 +300,9 @@ def sample_trilinear_batch(
     """Sample voxel data at world-space points using trilinear interpolation for a grid batch.
 
     Supports backpropagation w.r.t. both ``voxel_data`` and ``points``. First derivatives only:
-    where a gradient depends on something that requires grad, differentiating it again raises. The
-    gradient w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear
-    weights have kinks.
+    differentiating a returned gradient with respect to anything it depends on raises. The gradient
+    w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear weights
+    have kinks.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -324,9 +326,9 @@ def sample_trilinear_single(
     """Sample voxel data at world-space points using trilinear interpolation for a single grid.
 
     Supports backpropagation w.r.t. both ``voxel_data`` and ``points``. First derivatives only:
-    where a gradient depends on something that requires grad, differentiating it again raises. The
-    gradient w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear
-    weights have kinks.
+    differentiating a returned gradient with respect to anything it depends on raises. The gradient
+    w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear weights
+    have kinks.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.
@@ -416,8 +418,8 @@ def sample_bezier_batch(
     """Sample voxel data at world-space points using Bezier interpolation for a grid batch.
 
     Supports backpropagation w.r.t. both ``voxel_data`` and ``points``. First derivatives only:
-    where a gradient depends on something that requires grad, differentiating it again raises. The
-    gradient w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
+    differentiating a returned gradient with respect to anything it depends on raises. The gradient
+    w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -441,8 +443,8 @@ def sample_bezier_single(
     """Sample voxel data at world-space points using Bezier interpolation for a single grid.
 
     Supports backpropagation w.r.t. both ``voxel_data`` and ``points``. First derivatives only:
-    where a gradient depends on something that requires grad, differentiating it again raises. The
-    gradient w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
+    differentiating a returned gradient with respect to anything it depends on raises. The gradient
+    w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.
@@ -532,9 +534,9 @@ def splat_trilinear_batch(
     """Splat point data into voxels using trilinear weights for a grid batch.
 
     Supports backpropagation w.r.t. both ``points_data`` and ``points``. First derivatives only:
-    where a gradient depends on something that requires grad, differentiating it again raises. The
-    gradient w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear
-    weights have kinks.
+    differentiating a returned gradient with respect to anything it depends on raises. The gradient
+    w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear weights
+    have kinks.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -558,9 +560,9 @@ def splat_trilinear_single(
     """Splat point data into voxels using trilinear weights for a single grid.
 
     Supports backpropagation w.r.t. both ``points_data`` and ``points``. First derivatives only:
-    where a gradient depends on something that requires grad, differentiating it again raises. The
-    gradient w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear
-    weights have kinks.
+    differentiating a returned gradient with respect to anything it depends on raises. The gradient
+    w.r.t. ``points`` jumps across the planes through voxel centres, where the trilinear weights
+    have kinks.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.
@@ -590,8 +592,8 @@ def splat_bezier_batch(
     """Splat point data into voxels using Bezier weights for a grid batch.
 
     Supports backpropagation w.r.t. both ``points_data`` and ``points``. First derivatives only:
-    where a gradient depends on something that requires grad, differentiating it again raises. The
-    gradient w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
+    differentiating a returned gradient with respect to anything it depends on raises. The gradient
+    w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
 
     Args:
         grid (GridBatch): The grid batch defining the sparse topology.
@@ -615,8 +617,8 @@ def splat_bezier_single(
     """Splat point data into voxels using Bezier weights for a single grid.
 
     Supports backpropagation w.r.t. both ``points_data`` and ``points``. First derivatives only:
-    where a gradient depends on something that requires grad, differentiating it again raises. The
-    gradient w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
+    differentiating a returned gradient with respect to anything it depends on raises. The gradient
+    w.r.t. ``points`` is continuous: the Bezier weights are continuously differentiable.
 
     Args:
         grid (Grid): The single grid defining the sparse topology.
