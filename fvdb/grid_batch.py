@@ -1364,6 +1364,10 @@ class GridBatch:
         and "negative outside" SDF conventions are therefore handled identically, and a ray that enters
         the bbox already inside the surface is reported at the *exit* of the surface along the ray.
 
+        Supports backpropagation w.r.t. ``grid_scalars``: a hit between two consecutive valid voxels
+        gets the gradient of its linear interpolation; a hit after a gap, or no hit, gets none. Ray
+        origins and directions get no gradient.
+
         Args:
             ray_origins (JaggedTensor): Ray origins in world space. Shape: ``(batch_size, num_rays_for_grid_b, 3)``.
             ray_directions (JaggedTensor): Ray directions (should be normalized). Shape: ``(batch_size, num_rays_for_grid_b, 3)``.

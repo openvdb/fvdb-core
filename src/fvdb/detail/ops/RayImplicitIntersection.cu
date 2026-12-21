@@ -11,6 +11,9 @@
 #include <ATen/OpMathType.h>
 #include <c10/cuda/CUDAException.h>
 
+#include <tuple>
+#include <type_traits>
+
 namespace fvdb {
 namespace detail {
 namespace ops {
@@ -70,8 +73,14 @@ sgn(const T &val) {
 //    boundary.
 //  - `EpsZero` is a compile-time flag dispatched from the launcher when `eps == 0`, eliding the
 //    `if (deltaT < eps) continue;` branch which is the overwhelmingly common case.
+//  - `WithHits` (the autograd path) also records, for a contiguous hit, the batch-wide indices and
+//    times of the two bracketing voxels: the hit time is
+//    lam * t_prev + (1 - lam) * t_cur with lam = s_cur / (s_cur - s_prev), so these are all the
+//    backward needs. Other rays keep the -1 indices the launcher fills in (no gradient: a
+//    non-contiguous hit snaps to bracket-entry time, which does not depend on the scalars).
 template <typename ScalarT,
           bool EpsZero,
+          bool WithHits,
           template <typename T, int32_t D>
           typename JaggedAccessor,
           template <typename T, int32_t D>
@@ -84,6 +93,8 @@ rayImplicitCallback(int32_t bidx,
                     JaggedAccessor<ScalarT, 1> gridScalarsJ,
                     BatchGridAccessor batchAcc,
                     TensorAccessor<ScalarT, 1> outTimes,
+                    TensorAccessor<int64_t, 2> outHitIndices,
+                    TensorAccessor<at::opmath_type<ScalarT>, 2> outHitTimes,
                     ScalarT eps) {
     using MathType = at::opmath_type<ScalarT>;
 
@@ -92,6 +103,7 @@ rayImplicitCallback(int32_t bidx,
 
     const VoxelCoordTransform transform = batchAcc.dualTransform(bidx);
     const nanovdb::CoordBBox dualBbox   = batchAcc.dualBbox(bidx);
+    const int64_t voxelBase             = batchAcc.voxelOffset(bidx);
 
     const auto rayO  = raysO.data()[eidx];
     const auto rayD  = raysD.data()[eidx];
@@ -110,6 +122,7 @@ rayImplicitCallback(int32_t bidx,
     MathType lastScalar = MathType(0);
     MathType lastTime   = MathType(0);
     MathType lastT1     = MathType(0);
+    int64_t lastIndex   = -1;
     bool found          = false;
 
     for (auto it = HDDALeafVoxelIterator<decltype(gridAcc), ScalarT>(rayVox, gridAcc); it.isValid();
@@ -124,7 +137,8 @@ rayImplicitCallback(int32_t bidx,
         }
 
         const nanovdb::Coord &ijk = it->first;
-        const int64_t voxelIndex  = gridAcc.getValue(ijk) - 1;
+        // gridScalars is the whole batch's jdata: offset the grid-local index by the grid's base.
+        const int64_t voxelIndex  = static_cast<int64_t>(gridAcc.getValue(ijk)) - 1 + voxelBase;
         const MathType voxelValue = static_cast<MathType>(_loadReadOnly(&gridScalars[voxelIndex]));
         const MathType voxelTime  = MathType(0.5) * (t0 + t1);
         const int voxelSign       = sgn(voxelValue);
@@ -144,6 +158,14 @@ rayImplicitCallback(int32_t bidx,
             const MathType timeCont = lamCont * lastTime + (MathType(1) - lamCont) * voxelTime;
             const MathType hitTime  = contiguous ? timeCont : t0;
             _storeStreaming(&outTimes[eidx], static_cast<ScalarT>(hitTime));
+            if constexpr (WithHits) {
+                if (contiguous) {
+                    outHitIndices[eidx][0] = lastIndex;
+                    outHitIndices[eidx][1] = voxelIndex;
+                    outHitTimes[eidx][0]   = lastTime;
+                    outHitTimes[eidx][1]   = voxelTime;
+                }
+            }
             found = true;
             break;
         }
@@ -156,6 +178,7 @@ rayImplicitCallback(int32_t bidx,
             lastScalar = voxelValue;
             lastTime   = voxelTime;
             lastT1     = t1;
+            lastIndex  = voxelIndex;
         }
     }
     if (!found) {
@@ -163,13 +186,66 @@ rayImplicitCallback(int32_t bidx,
     }
 }
 
+template <torch::DeviceType DeviceTag, typename scalar_t, bool EpsZero, bool WithHits>
+void
+launchRayImplicit(const GridBatchData &batchHdl,
+                  const JaggedTensor &rayO,
+                  const JaggedTensor &rayD,
+                  const JaggedTensor &gridScalars,
+                  torch::Tensor &outTimes,
+                  torch::Tensor &outHitIndices,
+                  torch::Tensor &outHitTimes,
+                  float eps) {
+    using MathType      = at::opmath_type<scalar_t>;
+    auto batchAcc       = gridBatchAccessor<DeviceTag>(batchHdl);
+    auto rayDAcc        = jaggedAccessor<DeviceTag, scalar_t, 2>(rayD);
+    auto gridScalarsAcc = jaggedAccessor<DeviceTag, scalar_t, 1>(gridScalars);
+    auto outTimesAcc    = tensorAccessor<DeviceTag, scalar_t, 1>(outTimes);
+    auto hitIndicesAcc  = tensorAccessor<DeviceTag, int64_t, 2>(outHitIndices);
+    auto hitTimesAcc    = tensorAccessor<DeviceTag, MathType, 2>(outHitTimes);
+    const scalar_t epsT = scalar_t(eps);
+
+    if constexpr (DeviceTag == torch::kCUDA) {
+        auto cb = [=]
+            __device__(int32_t bidx, int32_t eidx, int32_t, JaggedRAcc64<scalar_t, 2> rOA) {
+                rayImplicitCallback<scalar_t, EpsZero, WithHits, JaggedRAcc64, TorchRAcc64>(
+                    bidx,
+                    eidx,
+                    rOA,
+                    rayDAcc,
+                    gridScalarsAcc,
+                    batchAcc,
+                    outTimesAcc,
+                    hitIndicesAcc,
+                    hitTimesAcc,
+                    epsT);
+            };
+        forEachJaggedElementChannelCUDA<scalar_t, 2>(1, rayO, cb);
+    } else {
+        auto cb = [=](int32_t bidx, int32_t eidx, int32_t, JaggedAcc<scalar_t, 2> rOA) {
+            rayImplicitCallback<scalar_t, EpsZero, WithHits, JaggedAcc, TorchAcc>(bidx,
+                                                                                  eidx,
+                                                                                  rOA,
+                                                                                  rayDAcc,
+                                                                                  gridScalarsAcc,
+                                                                                  batchAcc,
+                                                                                  outTimesAcc,
+                                                                                  hitIndicesAcc,
+                                                                                  hitTimesAcc,
+                                                                                  epsT);
+        };
+        forEachJaggedElementChannelCPU<scalar_t, 2>(1, rayO, cb);
+    }
+}
+
 template <torch::DeviceType DeviceTag>
-JaggedTensor
+std::tuple<JaggedTensor, torch::Tensor, torch::Tensor>
 RayImplicitIntersection(const GridBatchData &batchHdl,
                         const JaggedTensor &rayO,
                         const JaggedTensor &rayD,
                         const JaggedTensor &gridScalars,
-                        float eps) {
+                        float eps,
+                        bool withHits) {
     batchHdl.checkDevice(rayO);
     batchHdl.checkDevice(rayD);
     batchHdl.checkDevice(gridScalars);
@@ -209,6 +285,11 @@ RayImplicitIntersection(const GridBatchData &batchHdl,
 
     auto optsF             = torch::TensorOptions().dtype(rayO.dtype()).device(rayO.device());
     torch::Tensor outTimes = torch::empty({rayO.rsize(0)}, optsF);
+    // Hit voxels (autograd only): -1 unless the kernel records a contiguous hit.
+    const int64_t numHitRows    = withHits ? rayO.rsize(0) : 0;
+    torch::Tensor outHitIndices = torch::full({numHitRows, 2}, -1, optsF.dtype(torch::kInt64));
+    torch::Tensor outHitTimes =
+        torch::zeros({numHitRows, 2}, optsF.dtype(at::toOpMathType(rayO.scalar_type())));
 
     // `eps == 0` is the dominant call site (the Python binding's default). Specialise the kernel on
     // `EpsZero` so NVCC drops the per-voxel `deltaT < eps` branch and one register entirely in that
@@ -219,99 +300,37 @@ RayImplicitIntersection(const GridBatchData &batchHdl,
         rayO.scalar_type(),
         "RayImplicitIntersection",
         AT_WRAP([&]() {
-            auto batchAcc       = gridBatchAccessor<DeviceTag>(batchHdl);
-            auto rayDAcc        = jaggedAccessor<DeviceTag, scalar_t, 2>(rayD);
-            auto gridScalarsAcc = jaggedAccessor<DeviceTag, scalar_t, 1>(gridScalars);
-            auto outTimesAcc    = tensorAccessor<DeviceTag, scalar_t, 1>(outTimes);
-
-            if constexpr (DeviceTag == torch::kCUDA) {
-                if (epsZero) {
-                    auto cb = [=] __device__(int32_t bidx,
-                                             int32_t eidx,
-                                             int32_t cidx,
-                                             JaggedRAcc64<scalar_t, 2> rOA) {
-                        rayImplicitCallback<scalar_t,
-                                            /*EpsZero=*/true,
-                                            JaggedRAcc64,
-                                            TorchRAcc64>(bidx,
-                                                         eidx,
-                                                         rOA,
-                                                         rayDAcc,
-                                                         gridScalarsAcc,
-                                                         batchAcc,
-                                                         outTimesAcc,
-                                                         scalar_t(eps));
-                    };
-                    forEachJaggedElementChannelCUDA<scalar_t, 2>(1, rayO, cb);
+            auto launch = [&](auto epsZeroTag, auto withHitsTag) {
+                launchRayImplicit<DeviceTag,
+                                  scalar_t,
+                                  decltype(epsZeroTag)::value,
+                                  decltype(withHitsTag)::value>(
+                    batchHdl, rayO, rayD, gridScalars, outTimes, outHitIndices, outHitTimes, eps);
+            };
+            if (epsZero) {
+                if (withHits) {
+                    launch(std::true_type{}, std::true_type{});
                 } else {
-                    auto cb = [=] __device__(int32_t bidx,
-                                             int32_t eidx,
-                                             int32_t cidx,
-                                             JaggedRAcc64<scalar_t, 2> rOA) {
-                        rayImplicitCallback<scalar_t,
-                                            /*EpsZero=*/false,
-                                            JaggedRAcc64,
-                                            TorchRAcc64>(bidx,
-                                                         eidx,
-                                                         rOA,
-                                                         rayDAcc,
-                                                         gridScalarsAcc,
-                                                         batchAcc,
-                                                         outTimesAcc,
-                                                         scalar_t(eps));
-                    };
-                    forEachJaggedElementChannelCUDA<scalar_t, 2>(1, rayO, cb);
+                    launch(std::true_type{}, std::false_type{});
                 }
             } else {
-                if (epsZero) {
-                    auto cb =
-                        [=](int32_t bidx, int32_t eidx, int32_t cidx, JaggedAcc<scalar_t, 2> rOA) {
-                            rayImplicitCallback<scalar_t,
-                                                /*EpsZero=*/true,
-                                                JaggedAcc,
-                                                TorchAcc>(bidx,
-                                                          eidx,
-                                                          rOA,
-                                                          rayDAcc,
-                                                          gridScalarsAcc,
-                                                          batchAcc,
-                                                          outTimesAcc,
-                                                          scalar_t(eps));
-                        };
-                    forEachJaggedElementChannelCPU<scalar_t, 2>(1, rayO, cb);
+                if (withHits) {
+                    launch(std::false_type{}, std::true_type{});
                 } else {
-                    auto cb =
-                        [=](int32_t bidx, int32_t eidx, int32_t cidx, JaggedAcc<scalar_t, 2> rOA) {
-                            rayImplicitCallback<scalar_t,
-                                                /*EpsZero=*/false,
-                                                JaggedAcc,
-                                                TorchAcc>(bidx,
-                                                          eidx,
-                                                          rOA,
-                                                          rayDAcc,
-                                                          gridScalarsAcc,
-                                                          batchAcc,
-                                                          outTimesAcc,
-                                                          scalar_t(eps));
-                        };
-                    forEachJaggedElementChannelCPU<scalar_t, 2>(1, rayO, cb);
+                    launch(std::false_type{}, std::false_type{});
                 }
             }
         }),
         AT_EXPAND(AT_FLOATING_TYPES),
         c10::kHalf);
 
-    return rayO.jagged_like(outTimes);
+    return {rayO.jagged_like(outTimes), outHitIndices, outHitTimes};
 }
 
-} // anonymous namespace
-
-JaggedTensor
-rayImplicitIntersection(const GridBatchData &batchHdl,
-                        const JaggedTensor &rayOrigins,
-                        const JaggedTensor &rayDirections,
-                        const JaggedTensor &gridScalars,
-                        float eps) {
+void
+checkListDims(const JaggedTensor &rayOrigins,
+              const JaggedTensor &rayDirections,
+              const JaggedTensor &gridScalars) {
     TORCH_CHECK_VALUE(
         rayOrigins.ldim() == 1,
         "Expected ray_origins to have 1 list dimension, i.e. be a single list of coordinate values, but got",
@@ -327,9 +346,33 @@ rayImplicitIntersection(const GridBatchData &batchHdl,
         "Expected grid_scalars to have 1 list dimension, i.e. be a single list of coordinate values, but got",
         gridScalars.ldim(),
         "list dimensions");
+}
+
+} // anonymous namespace
+
+JaggedTensor
+rayImplicitIntersection(const GridBatchData &batchHdl,
+                        const JaggedTensor &rayOrigins,
+                        const JaggedTensor &rayDirections,
+                        const JaggedTensor &gridScalars,
+                        float eps) {
+    checkListDims(rayOrigins, rayDirections, gridScalars);
+    return FVDB_DISPATCH_KERNEL_DEVICE(rayOrigins.device(), [&]() {
+        return std::get<0>(RayImplicitIntersection<DeviceTag>(
+            batchHdl, rayOrigins, rayDirections, gridScalars, eps, /*withHits=*/false));
+    });
+}
+
+std::tuple<JaggedTensor, torch::Tensor, torch::Tensor>
+rayImplicitIntersectionWithHits(const GridBatchData &batchHdl,
+                                const JaggedTensor &rayOrigins,
+                                const JaggedTensor &rayDirections,
+                                const JaggedTensor &gridScalars,
+                                float eps) {
+    checkListDims(rayOrigins, rayDirections, gridScalars);
     return FVDB_DISPATCH_KERNEL_DEVICE(rayOrigins.device(), [&]() {
         return RayImplicitIntersection<DeviceTag>(
-            batchHdl, rayOrigins, rayDirections, gridScalars, eps);
+            batchHdl, rayOrigins, rayDirections, gridScalars, eps, /*withHits=*/true);
     });
 }
 

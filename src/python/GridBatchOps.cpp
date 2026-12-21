@@ -470,6 +470,14 @@ bind_grid_batch_ops(py::module &m) {
           py::arg("grid_scalars"),
           py::arg("eps"));
 
+    m.def("ray_implicit_intersection_with_hits",
+          &ops::rayImplicitIntersectionWithHits,
+          py::arg("grid"),
+          py::arg("ray_origins"),
+          py::arg("ray_directions"),
+          py::arg("grid_scalars"),
+          py::arg("eps"));
+
     // -----------------------------------------------------------------------
     // Meshing / TSDF
     // -----------------------------------------------------------------------
