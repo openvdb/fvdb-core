@@ -188,6 +188,15 @@ class TestRayImplicitIntersectionGrad(unittest.TestCase):
         self.assertEqual(g.shape, (0,))
 
     @parameterized.expand(_DEVICES)
+    def test_invalid_eps_raises(self, device):
+        grid = _dense_grid(device)
+        s = _sphere(grid, 0.42)
+        o, d = _rays(grid, 4, seed=9)
+        for eps in (-1e-3, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=str(eps)):
+                F.ray_implicit_intersection_single(grid, o, d, s, eps=eps)
+
+    @parameterized.expand(_DEVICES)
     def test_batch_size_mismatch_raises(self, device):
         grid = _dense_grid(device)
         batch = fvdb.GridBatch.from_ijk(fvdb.JaggedTensor([grid.ijk, grid.ijk]), voxel_sizes=0.1)

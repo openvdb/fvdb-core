@@ -1376,7 +1376,8 @@ class GridBatch:
                 parameter); shorter spans are skipped.
 
         Returns:
-            intersections (JaggedTensor): Intersection information for each ray.
+            intersections (JaggedTensor): Intersection distance per ray, or ``-1`` if no intersection
+                (every ray, for a grid with no voxels).
 
         .. seealso:: :meth:`Grid.ray_implicit_intersection`
         """

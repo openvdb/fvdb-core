@@ -30,6 +30,7 @@
 
 #include <gtest/gtest.h>
 
+#include <concepts>
 #include <utility>
 #include <vector>
 
@@ -168,6 +169,7 @@ makeActiveRun() {
 }
 
 template <typename IterT, typename RayT, typename AccT>
+    requires std::constructible_from<IterT, const RayT &, const AccT &>
 void
 expectWalkStopsAtRayEnd(const RayT &ray, const AccT &acc) {
     int count      = 0;
@@ -230,10 +232,11 @@ TEST(HDDAIterators, DoubleRaySegmentEndsAtRayEnd) {
     auto handle = makeActiveRun();
     auto acc    = handle.grid<float>()->getAccessor();
     using AccT  = decltype(acc);
-    const nanovdb::math::Ray<double> ray(nanovdb::math::Vec3<double>(-1.0, 0.5, 0.5),
-                                         nanovdb::math::Vec3<double>(1.0, 0.0, 0.0),
-                                         0.0,
-                                         7.3); // not representable in float
+    const nanovdb::math::Ray<double> ray(
+        nanovdb::math::Vec3<double>(-1.0, 0.5, 0.5),
+        nanovdb::math::Vec3<double>(1.0, 0.0, 0.0),
+        0.0,
+        7.3); // pins existing behaviour: passes on the pre-branch header too
     int count = 0;
     for (auto it = fvdb::HDDASegmentIterator<AccT, double>(ray, acc); it.isValid(); ++it) {
         EXPECT_DOUBLE_EQ(it->t0, 1.0);

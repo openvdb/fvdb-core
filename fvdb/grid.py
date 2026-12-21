@@ -1259,7 +1259,8 @@ class Grid:
 
         Returns:
             intersection_distances (torch.Tensor): Distance along each ray,
-                or ``-1`` if no intersection. Shape ``(N,)``.
+                or ``-1`` if no intersection (every ray, for a grid with no voxels).
+                Shape ``(N,)``.
         """
         from . import functional
 

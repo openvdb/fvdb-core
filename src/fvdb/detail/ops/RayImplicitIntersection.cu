@@ -12,6 +12,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/util/Half.h>
 
+#include <cmath>
 #include <tuple>
 #include <type_traits>
 
@@ -63,9 +64,8 @@ sgn(const T &val) {
 //
 // Performance notes:
 //
-//  - All output writes go through `_storeStreaming` / `_storeStreamingPair` (`__stwt`, `.CS` in
-//    SASS) so the write-once output lines never get promoted into L1 and evict the active-mask
-//    leaf data we are walking.
+//  - All output writes go through `_storeStreaming` / `_storeStreamingPair`, which use the
+//    write-through cache hint (`__stwt`, PTX `st.global.wt`) for these write-once outputs.
 //  - `gridScalars` is read through the read-only data cache via `_loadReadOnly` (`__ldg`, `.NC`
 //    in SASS) so the side-buffer SDF data shares cache capacity instead of contending with the
 //    leaf accessor.
@@ -96,7 +96,7 @@ rayImplicitCallback(int32_t bidx,
                     TensorAccessor<ScalarT, 1> outTimes,
                     TensorAccessor<int64_t, 2> outHitIndices,
                     TensorAccessor<at::opmath_type<ScalarT>, 2> outHitTimes,
-                    ScalarT eps) {
+                    at::opmath_type<ScalarT> eps) {
     using MathType = at::opmath_type<ScalarT>;
 
     const nanovdb::OnIndexGrid *gpuGrid = batchAcc.grid(bidx);
@@ -132,7 +132,7 @@ rayImplicitCallback(int32_t bidx,
         const MathType t1     = it->second.t1;
         const MathType deltaT = t1 - t0;
         if constexpr (!EpsZero) {
-            if (deltaT < static_cast<MathType>(eps)) {
+            if (deltaT < eps) {
                 continue;
             }
         }
@@ -204,7 +204,7 @@ launchRayImplicit(const GridBatchData &batchHdl,
     auto outTimesAcc    = tensorAccessor<DeviceTag, scalar_t, 1>(outTimes);
     auto hitIndicesAcc  = tensorAccessor<DeviceTag, int64_t, 2>(outHitIndices);
     auto hitTimesAcc    = tensorAccessor<DeviceTag, MathType, 2>(outHitTimes);
-    const scalar_t epsT = scalar_t(eps);
+    const MathType epsT = MathType(eps); // not rounded to half for half rays
 
     if constexpr (DeviceTag == torch::kCUDA) {
         auto cb = [=]
@@ -250,6 +250,7 @@ RayImplicitIntersection(const GridBatchData &batchHdl,
     batchHdl.checkDevice(rayO);
     batchHdl.checkDevice(rayD);
     batchHdl.checkDevice(gridScalars);
+    TORCH_CHECK_VALUE(std::isfinite(eps) && eps >= 0.0f, "eps must be finite and non-negative");
     TORCH_CHECK_VALUE(batchHdl.batchSize() == rayO.num_outer_lists(),
                       "ray_origins must have the same batch size as the grid batch");
     TORCH_CHECK_VALUE(batchHdl.batchSize() == rayD.num_outer_lists(),
