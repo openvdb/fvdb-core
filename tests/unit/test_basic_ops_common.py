@@ -61,7 +61,7 @@ def _random_points(grid_count: int, device: torch.device | str) -> list[torch.Te
 
 
 def _ijk_per_grid(grid: Grid | GridBatch):
-    # Put data into uniform array of tensors or jagged tensors for assertion
+    # Return one coordinate tensor per grid for comparison.
     return [grid.ijk] if isinstance(grid, Grid) else grid.ijk.unbind()
 
 
@@ -120,12 +120,11 @@ class TestBasicOpsCommon(unittest.TestCase):
 
     @expand_tests(GRID_CASES)
     def test_merge_empty_grids(self, device, case: GridAdapter):
-        # Prepare the data objects which can be either Grid or GridBatch
         points = _random_points(case.grid_count, device)
         grid = case.from_points(points, voxel_size=0.4)
         empty = case.from_points([p[:0] for p in points], voxel_size=0.4)
 
-        # Common logic for both Grid and Grid Batch: it test the merge both way.
+        # Verify merging with an empty grid in both directions.
         self.assertGridIJKEqual(grid.merged_grid(empty), grid)
         self.assertGridIJKEqual(empty.merged_grid(grid), grid)
         self.assertGridIJKEqual(empty.merged_grid(empty), empty)
@@ -167,7 +166,7 @@ class TestBasicOpsCommon(unittest.TestCase):
         grid = _pruning_grid(case, device)
         parts = _ijk_per_grid(grid)
         masks = [torch.arange(len(ijk), device=device) % 2 == 0 for ijk in parts]
-        expected = case.from_ijk_like(grid, [ijk[::2] for ijk in parts])
+        expected = case.from_ijk_like(grid, [ijk[::2].contiguous() for ijk in parts])
 
         self.assertGridIJKEqual(grid.pruned_grid(case.pack(masks)), expected)
 
