@@ -74,6 +74,19 @@ class TestBasicOpsCommon(unittest.TestCase):
         self.assertIsInstance(actual, type(expected))
         torch.testing.assert_close(_ijk_per_grid(actual), _ijk_per_grid(expected), rtol=0, atol=0)
 
+    @expand_tests(GRID_CASES)
+    def test_dilate_grid(self, device, case: GridAdapter):
+        grid = case.from_points(_random_points(case.grid_count, device), voxel_size=0.4)
+        radius = 2
+
+        # Expand each voxel by the full cube of offsets. from_ijk removes overlaps within each grid.
+        axis = torch.arange(-radius, radius + 1, dtype=torch.int32, device=device)
+        offsets = torch.cartesian_prod(axis, axis, axis)
+        expected_ijk = [(ijk[:, None, :] + offsets).reshape(-1, 3) for ijk in _ijk_per_grid(grid)]
+        expected = case.from_ijk_like(grid, expected_ijk)
+
+        self.assertGridIJKEqual(grid.dilated_grid(radius), expected)
+
     @expand_tests(_grid_cases(1, 2))
     def test_dilate_grid_zero(self, device, case: GridAdapter):
         points = [torch.randn(500, 3, device=device, dtype=torch.float32) for _ in range(case.grid_count)]

@@ -1,7 +1,6 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
 #
-import itertools
 import pickle
 import unittest
 
@@ -34,40 +33,6 @@ class TestBasicOpsSingle(unittest.TestCase):
         torch.random.manual_seed(0)
         np.random.seed(0)
         pass
-
-    @parameterized.expand(["cpu", "cuda"])
-    def test_dilate_grid(self, device):
-        def get_points(npc: int, device: torch.device | str) -> torch.Tensor:
-            return torch.randn((npc, 3), dtype=torch.float32, device=device, requires_grad=False)
-
-        vxl_size = 0.4
-        npc = int(torch.randint(low=0, high=1000, size=(1,), device=device).cpu().item())
-        plist = get_points(npc, device)
-        grid = Grid.from_points(plist, voxel_size=[vxl_size] * 3)
-
-        d_amt = 2
-        dilated_grid = grid.dilated_grid(d_amt)
-
-        ijk = grid.ijk
-        if ijk.numel == 0:
-            expected_ijk = ijk
-        else:
-            dilated_ijk = torch.cat(
-                [
-                    ijk + torch.tensor([[a, b, c]]).to(ijk)
-                    for (a, b, c) in itertools.product(range(-d_amt, d_amt + 1), repeat=3)
-                ],
-                dim=0,
-            )
-            expected_ijk = dilated_ijk
-
-        expected_grid = Grid.from_ijk(
-            expected_ijk,
-            voxel_size=grid.voxel_size,
-            origin=grid.origin,
-        )
-
-        self.assertTrue(torch.equal(dilated_grid.ijk, expected_grid.ijk))
 
     @parameterized.expand(["cpu", "cuda"])
     def test_prune_grids(self, device):
