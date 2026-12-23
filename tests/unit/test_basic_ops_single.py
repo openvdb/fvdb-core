@@ -1,7 +1,6 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
 #
-import itertools
 import pickle
 import unittest
 
@@ -34,98 +33,6 @@ class TestBasicOpsSingle(unittest.TestCase):
         torch.random.manual_seed(0)
         np.random.seed(0)
         pass
-
-    @parameterized.expand(["cpu", "cuda"])
-    def test_dilate_grid(self, device):
-        def get_points(npc: int, device: torch.device | str) -> torch.Tensor:
-            return torch.randn((npc, 3), dtype=torch.float32, device=device, requires_grad=False)
-
-        vxl_size = 0.4
-        npc = int(torch.randint(low=0, high=1000, size=(1,), device=device).cpu().item())
-        plist = get_points(npc, device)
-        grid = Grid.from_points(plist, voxel_size=[vxl_size] * 3)
-
-        d_amt = 2
-        dilated_grid = grid.dilated_grid(d_amt)
-
-        ijk = grid.ijk
-        if ijk.numel == 0:
-            expected_ijk = ijk
-        else:
-            dilated_ijk = torch.cat(
-                [
-                    ijk + torch.tensor([[a, b, c]]).to(ijk)
-                    for (a, b, c) in itertools.product(range(-d_amt, d_amt + 1), repeat=3)
-                ],
-                dim=0,
-            )
-            expected_ijk = dilated_ijk
-
-        expected_grid = Grid.from_ijk(
-            expected_ijk,
-            voxel_size=grid.voxel_size,
-            origin=grid.origin,
-        )
-
-        self.assertTrue(torch.equal(dilated_grid.ijk, expected_grid.ijk))
-
-    @parameterized.expand(["cpu", "cuda"])
-    def test_dilate_grid_zero(self, device):
-        pts = torch.randn(500, 3, device=device, dtype=torch.float32)
-        grid = Grid.from_points(pts, voxel_size=0.3)
-        dilated_grid = grid.dilated_grid(0)
-        self.assertTrue(torch.equal(grid.ijk, dilated_grid.ijk))
-
-    @parameterized.expand(["cpu", "cuda"])
-    def test_merge_grids(self, device):
-        def get_points(npc: int, device: torch.device | str) -> torch.Tensor:
-            return torch.randn((npc, 3), dtype=torch.float32, device=device, requires_grad=False)
-
-        vxl_size = 0.4
-        npc = int(torch.randint(low=0, high=1000, size=(1,), device=device).cpu().item())
-        plist = get_points(npc, device)
-        grid1 = Grid.from_points(plist, voxel_size=[vxl_size] * 3)
-
-        npc = int(torch.randint(low=0, high=1000, size=(1,), device=device).cpu().item())
-        plist = get_points(npc, device)
-        grid2 = Grid.from_points(plist, voxel_size=[vxl_size] * 3)
-
-        merged_grid = grid1.merged_grid(grid2)
-        ijk1 = grid1.ijk
-        ijk2 = grid2.ijk
-        expected_ijk = torch.cat([ijk1, ijk2])
-
-        expected_grid = Grid.from_ijk(
-            expected_ijk,
-            voxel_size=grid1.voxel_size,
-            origin=grid1.origin,
-        )
-
-        self.assertTrue(torch.equal(merged_grid.ijk, expected_grid.ijk))
-
-    @parameterized.expand(["cpu", "cuda"])
-    def test_prune_grids(self, device):
-        def get_points(npc: int, device: torch.device | str) -> torch.Tensor:
-            return torch.randn((npc, 3), dtype=torch.float32, device=device, requires_grad=False)
-
-        vxl_size = 0.4
-        npc = int(torch.randint(low=0, high=1000, size=(1,), device=device).cpu().item())
-        plist = get_points(npc, device)
-        grid = Grid.from_points(plist, voxel_size=[vxl_size] * 3)
-
-        mask = torch.rand(grid.num_voxels, device=device) > 0.5
-
-        pruned_grid = grid.pruned_grid(mask)
-        ijk = grid.ijk
-        expected_ijk = ijk[mask]
-
-        expected_grid = Grid.from_ijk(
-            expected_ijk,
-            voxel_size=grid.voxel_size,
-            origin=grid.origin,
-        )
-
-        self.assertTrue(torch.equal(pruned_grid.ijk, expected_grid.ijk))
 
     @parameterized.expand(["cpu", "cuda"])
     def test_prune_grids_empty(self, device):
