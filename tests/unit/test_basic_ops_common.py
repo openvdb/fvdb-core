@@ -47,10 +47,12 @@ class GridAdapter:
         raise TypeError(f"Expected {self.grid_type.__name__}, got {type(grid).__name__}")
 
 
-GRID_CASES = list(itertools.product(
-    ["cpu", "cuda"],
-    [GridAdapter(Grid, 1), GridAdapter(GridBatch, 2)])
-)
+def _grid_cases(*batch_sizes: int):
+    adapters = [GridAdapter(Grid, 1)] + [GridAdapter(GridBatch, n) for n in batch_sizes]
+    return list(itertools.product(["cpu", "cuda"], adapters))
+
+
+GRID_CASES = _grid_cases(2)
 
 
 def _random_points(grid_count: int, device: torch.device | str) -> list[torch.Tensor]:
@@ -71,6 +73,15 @@ class TestBasicOpsCommon(unittest.TestCase):
     def assertGridIJKEqual(self, actual, expected):
         self.assertIsInstance(actual, type(expected))
         torch.testing.assert_close(_ijk_per_grid(actual), _ijk_per_grid(expected), rtol=0, atol=0)
+
+    @expand_tests(_grid_cases(1, 2))
+    def test_dilate_grid_zero(self, device, case: GridAdapter):
+        points = [torch.randn(500, 3, device=device, dtype=torch.float32) for _ in range(case.grid_count)]
+        grid = case.from_points(points, voxel_size=0.3)
+
+        # GridBatch can return itself for zero dilation, so preserve the original coordinates first.
+        expected = case.from_ijk_like(grid, _ijk_per_grid(grid))
+        self.assertGridIJKEqual(grid.dilated_grid(0), expected)
 
     @expand_tests(GRID_CASES)
     def test_merge_grids(self, device, case: GridAdapter):
