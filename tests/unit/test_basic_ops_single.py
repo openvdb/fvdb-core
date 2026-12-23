@@ -77,33 +77,6 @@ class TestBasicOpsSingle(unittest.TestCase):
         self.assertTrue(torch.equal(grid.ijk, dilated_grid.ijk))
 
     @parameterized.expand(["cpu", "cuda"])
-    def test_merge_grids(self, device):
-        def get_points(npc: int, device: torch.device | str) -> torch.Tensor:
-            return torch.randn((npc, 3), dtype=torch.float32, device=device, requires_grad=False)
-
-        vxl_size = 0.4
-        npc = int(torch.randint(low=0, high=1000, size=(1,), device=device).cpu().item())
-        plist = get_points(npc, device)
-        grid1 = Grid.from_points(plist, voxel_size=[vxl_size] * 3)
-
-        npc = int(torch.randint(low=0, high=1000, size=(1,), device=device).cpu().item())
-        plist = get_points(npc, device)
-        grid2 = Grid.from_points(plist, voxel_size=[vxl_size] * 3)
-
-        merged_grid = grid1.merged_grid(grid2)
-        ijk1 = grid1.ijk
-        ijk2 = grid2.ijk
-        expected_ijk = torch.cat([ijk1, ijk2])
-
-        expected_grid = Grid.from_ijk(
-            expected_ijk,
-            voxel_size=grid1.voxel_size,
-            origin=grid1.origin,
-        )
-
-        self.assertTrue(torch.equal(merged_grid.ijk, expected_grid.ijk))
-
-    @parameterized.expand(["cpu", "cuda"])
     def test_prune_grids(self, device):
         def get_points(npc: int, device: torch.device | str) -> torch.Tensor:
             return torch.randn((npc, 3), dtype=torch.float32, device=device, requires_grad=False)

@@ -37,8 +37,25 @@ class GridAdapter:
             return Grid.from_points(points, voxel_size=voxel_size)
         return GridBatch.from_points(points, voxel_sizes=voxel_size)
 
+    def from_ijk_like(self, grid: Grid | GridBatch, parts: list[torch.Tensor]) -> Grid | GridBatch:
+        """Build a grid from per-grid coordinates using the input grid's spatial transforms."""
+        ijk = self.pack(parts)
+        if isinstance(grid, Grid) and isinstance(ijk, torch.Tensor):
+            return Grid.from_ijk(ijk, voxel_size=grid.voxel_size, origin=grid.origin)
+        if isinstance(grid, GridBatch) and isinstance(ijk, JaggedTensor):
+            return GridBatch.from_ijk(ijk, voxel_sizes=grid.voxel_sizes, origins=grid.origins)
+        raise TypeError(f"Expected {self.grid_type.__name__}, got {type(grid).__name__}")
 
-GRID_CASES = list(itertools.product(["cpu", "cuda"], [GridAdapter(Grid, 1), GridAdapter(GridBatch, 2)]))
+
+GRID_CASES = list(itertools.product(
+    ["cpu", "cuda"],
+    [GridAdapter(Grid, 1), GridAdapter(GridBatch, 2)])
+)
+
+
+def _random_points(grid_count: int, device: torch.device | str) -> list[torch.Tensor]:
+    counts = torch.randint(0, 1000, (grid_count,), device=device).tolist()
+    return [torch.randn((n, 3), dtype=torch.float32, device=device) for n in counts]
 
 
 def _ijk_per_grid(grid: Grid | GridBatch):
@@ -56,10 +73,22 @@ class TestBasicOpsCommon(unittest.TestCase):
         torch.testing.assert_close(_ijk_per_grid(actual), _ijk_per_grid(expected), rtol=0, atol=0)
 
     @expand_tests(GRID_CASES)
+    def test_merge_grids(self, device, case: GridAdapter):
+        grid1 = case.from_points(_random_points(case.grid_count, device), voxel_size=0.4)
+        grid2 = case.from_points(_random_points(case.grid_count, device), voxel_size=0.4)
+
+        # Concatenate each pair separately. from_ijk removes duplicate coordinates.
+        pairs = zip(_ijk_per_grid(grid1), _ijk_per_grid(grid2), strict=True)
+        expected = case.from_ijk_like(grid1, [torch.cat(pair) for pair in pairs])
+
+        self.assertGridIJKEqual(grid1.merged_grid(grid2), expected)
+        self.assertGridIJKEqual(grid2.merged_grid(grid1), expected)
+        self.assertGridIJKEqual(grid1.merged_grid(grid1), grid1)
+
+    @expand_tests(GRID_CASES)
     def test_merge_empty_grids(self, device, case: GridAdapter):
         # Prepare the data objects which can be either Grid or GridBatch
-        counts = torch.randint(0, 1000, (case.grid_count,), device=device).tolist()
-        points = [torch.randn((n, 3), dtype=torch.float32, device=device) for n in counts]
+        points = _random_points(case.grid_count, device)
         grid = case.from_points(points, voxel_size=0.4)
         empty = case.from_points([p[:0] for p in points], voxel_size=0.4)
 
