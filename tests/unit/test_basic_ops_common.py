@@ -65,6 +65,15 @@ def _ijk_per_grid(grid: Grid | GridBatch):
     return [grid.ijk] if isinstance(grid, Grid) else grid.ijk.unbind()
 
 
+def _pruning_grid(case: GridAdapter, device: torch.device | str):
+    # Distinct voxel centers, with an odd first grid so alternating masks must restart at the batch boundary.
+    points = [
+        torch.tensor([[i, j, 0] for j in range(3 + i)], dtype=torch.float32, device=device)
+        for i in range(case.grid_count)
+    ]
+    return case.from_points(points, voxel_size=1.0)
+
+
 class TestBasicOpsCommon(unittest.TestCase):
     def setUp(self):
         torch.random.manual_seed(0)
@@ -120,3 +129,52 @@ class TestBasicOpsCommon(unittest.TestCase):
         self.assertGridIJKEqual(grid.merged_grid(empty), grid)
         self.assertGridIJKEqual(empty.merged_grid(grid), grid)
         self.assertGridIJKEqual(empty.merged_grid(empty), empty)
+
+    @expand_tests(GRID_CASES)
+    def test_prune_grids(self, device, case: GridAdapter):
+        grid = case.from_points(_random_points(case.grid_count, device), voxel_size=0.4)
+        parts = _ijk_per_grid(grid)
+
+        # Draw one mask in voxel order, then split it at the grid boundaries.
+        counts = [len(ijk) for ijk in parts]
+        mask = torch.rand(sum(counts), device=device) > 0.5
+        masks = list(mask.split(counts))
+        expected_ijk = [ijk[keep] for ijk, keep in zip(parts, masks, strict=True)]
+        expected = case.from_ijk_like(grid, expected_ijk)
+
+        self.assertGridIJKEqual(grid.pruned_grid(case.pack(masks)), expected)
+
+    @expand_tests(
+        [
+            (device, case, keep)
+            for device, case in GRID_CASES
+            for keep in itertools.product([True, False], repeat=case.grid_count)
+        ]
+    )
+    def test_prune_grids_uniform_masks(self, device, case: GridAdapter, keep):
+        grid = _pruning_grid(case, device)
+        masks = []
+        expected_ijk = []
+        for ijk, keep_all in zip(_ijk_per_grid(grid), keep, strict=True):
+            masks.append(torch.full((len(ijk),), keep_all, dtype=torch.bool, device=device))
+            expected_ijk.append(ijk if keep_all else ijk[:0])
+
+        expected = case.from_ijk_like(grid, expected_ijk)
+        self.assertGridIJKEqual(grid.pruned_grid(case.pack(masks)), expected)
+
+    @expand_tests(GRID_CASES)
+    def test_prune_grids_alternating_mask(self, device, case: GridAdapter):
+        grid = _pruning_grid(case, device)
+        parts = _ijk_per_grid(grid)
+        masks = [torch.arange(len(ijk), device=device) % 2 == 0 for ijk in parts]
+        expected = case.from_ijk_like(grid, [ijk[::2] for ijk in parts])
+
+        self.assertGridIJKEqual(grid.pruned_grid(case.pack(masks)), expected)
+
+    @expand_tests(GRID_CASES)
+    def test_prune_grids_empty_mask(self, device, case: GridAdapter):
+        points = [torch.empty((0, 3), dtype=torch.float32, device=device) for _ in range(case.grid_count)]
+        grid = case.from_points(points, voxel_size=1.0)
+        masks = [torch.empty(0, dtype=torch.bool, device=device) for _ in range(case.grid_count)]
+
+        self.assertGridIJKEqual(grid.pruned_grid(case.pack(masks)), grid)

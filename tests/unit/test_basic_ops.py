@@ -36,39 +36,6 @@ class TestBasicOps(unittest.TestCase):
         np.random.seed(0)
 
     @parameterized.expand(["cpu", "cuda"])
-    def test_prune_grids(self, device):
-        def get_point_list(npc: list, device: torch.device | str) -> list[torch.Tensor]:
-            batch_size = len(npc)
-            plist = []
-            for i in range(batch_size):
-                ni = npc[i]
-                plist.append(torch.randn((ni, 3), dtype=torch.float32, device=device, requires_grad=False))
-            return plist
-
-        batch_size = 2
-        vxl_size = 0.4
-        npc = torch.randint(low=0, high=1000, size=(batch_size,), device=device).tolist()
-        plist = get_point_list(npc, device)
-        pc_jagged = fvdb.JaggedTensor(plist)
-        grid_batch = fvdb.GridBatch.from_points(pc_jagged, voxel_sizes=[[vxl_size] * 3] * batch_size)
-
-        mask = grid_batch.jagged_like(torch.rand(grid_batch.total_voxels, device=device) > 0.5)
-
-        pruned_grid_batch = grid_batch.pruned_grid(mask)
-        expected_ijk = []
-        for i in range(batch_size):
-            ijk_i = grid_batch.ijk[i].jdata
-            ijk_pruned = ijk_i[mask[i].jdata]
-            expected_ijk.append(ijk_pruned)
-        expected_ijk = fvdb.JaggedTensor(expected_ijk)
-
-        expected_grid = fvdb.GridBatch.from_ijk(
-            expected_ijk, voxel_sizes=grid_batch.voxel_sizes, origins=grid_batch.origins
-        )
-
-        self.assertTrue(torch.equal(pruned_grid_batch.ijk.jdata, expected_grid.ijk.jdata))
-
-    @parameterized.expand(["cpu", "cuda"])
     def test_prune_grids_empty(self, device):
         def get_point_list(npc: list, device: torch.device | str) -> list[torch.Tensor]:
             batch_size = len(npc)

@@ -35,30 +35,6 @@ class TestBasicOpsSingle(unittest.TestCase):
         pass
 
     @parameterized.expand(["cpu", "cuda"])
-    def test_prune_grids(self, device):
-        def get_points(npc: int, device: torch.device | str) -> torch.Tensor:
-            return torch.randn((npc, 3), dtype=torch.float32, device=device, requires_grad=False)
-
-        vxl_size = 0.4
-        npc = int(torch.randint(low=0, high=1000, size=(1,), device=device).cpu().item())
-        plist = get_points(npc, device)
-        grid = Grid.from_points(plist, voxel_size=[vxl_size] * 3)
-
-        mask = torch.rand(grid.num_voxels, device=device) > 0.5
-
-        pruned_grid = grid.pruned_grid(mask)
-        ijk = grid.ijk
-        expected_ijk = ijk[mask]
-
-        expected_grid = Grid.from_ijk(
-            expected_ijk,
-            voxel_size=grid.voxel_size,
-            origin=grid.origin,
-        )
-
-        self.assertTrue(torch.equal(pruned_grid.ijk, expected_grid.ijk))
-
-    @parameterized.expand(["cpu", "cuda"])
     def test_prune_grids_empty(self, device):
         def get_points(npc: int, device: torch.device | str) -> torch.Tensor:
             return torch.randn((npc, 3), dtype=torch.float32, device=device, requires_grad=False)
