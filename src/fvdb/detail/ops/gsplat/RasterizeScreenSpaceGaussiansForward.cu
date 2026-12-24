@@ -36,15 +36,16 @@ struct RasterizeForwardArgs {
 
     constexpr static bool IS_CHUNKED = (NUM_CHANNELS != NUM_SHARED_CHANNELS);
 
-    JaggedRAcc64<ScalarType, 2> mOutFeatures; // [[nPixels, NUM_CHANNELS]_0..._C]
-    JaggedRAcc64<ScalarType, 2> mOutAlphas;   // [[nPixels, 1]_0..._C]
-    JaggedRAcc64<int32_t, 1> mOutLastIds;     // [[nPixels]_0..._C]
+    // P is C * H * W in dense mode or the total number of active pixels in sparse mode.
+    fvdb::TorchRAcc64<ScalarType, 2> mOutFeatures; // [P, NUM_CHANNELS]
+    fvdb::TorchRAcc64<ScalarType, 2> mOutAlphas;   // [P, 1]
+    fvdb::TorchRAcc64<int32_t, 1> mOutLastIds;     // [P]
 
     RasterizeForwardArgs(
-        const torch::Tensor &means2d,         // [C, N, 2] or [nnz, 2]
-        const torch::Tensor &conics,          // [C, N, 3] or [nnz, 3]
-        const torch::Tensor &opacities,       // [C, N] or [nnz]
-        const torch::Tensor &features,        // [C, N, NUM_CHANNELS] or [nnz, NUM_CHANNELS]
+        const torch::Tensor &means2d,              // [C, N, 2] or [nnz, 2]
+        const torch::Tensor &conics,               // [C, N, 3] or [nnz, 3]
+        const torch::Tensor &opacities,            // [C, N] or [nnz]
+        const torch::Tensor &features,             // [C, N, NUM_CHANNELS] or [nnz, NUM_CHANNELS]
         const std::optional<torch::Tensor> &backgrounds, // [C, NUM_CHANNELS]
         const std::optional<torch::Tensor> &masks,       // [C, numTilesH, numTilesW]
         const RenderWindow2D &renderWindow,
@@ -52,12 +53,10 @@ struct RasterizeForwardArgs {
         const uint32_t blockOffset,
         const torch::Tensor &tileOffsets,     // [C, numTilesH, numTilesW]
         const torch::Tensor &tileGaussianIds, // [totalIntersections]
-        // output JaggedTensors:
-        // In Dense mode, first dimension X = C * renderHeight * renderWidth
-        // In Sparse mode, first dimension X = C * nPixels_i (i from 0 to C-1)
-        const fvdb::JaggedTensor &outFeatures,                          // [X, NUM_CHANNELS]
-        const fvdb::JaggedTensor &outAlphas,                            // [X, 1]
-        const fvdb::JaggedTensor &outLastIds,                           // [X]
+        const torch::Tensor &outFeatures,     // [P, NUM_CHANNELS]
+        const torch::Tensor &outAlphas,       // [P, 1]
+        const torch::Tensor &outLastIds,      // [P]
+        // Sparse pixel selection
         const std::optional<torch::Tensor> &activeTiles = std::nullopt, // [AT]
         const std::optional<torch::Tensor> &tilePixelMask =
             std::nullopt, // [AT, wordsPerTileBitmask] e.g. [AT, 4]
@@ -78,16 +77,16 @@ struct RasterizeForwardArgs {
                      tilePixelMask,
                      tilePixelCumsum,
                      pixelMap),
-          mOutFeatures(initJaggedAccessor<ScalarType, 2>(outFeatures, "outFeatures")),
-          mOutAlphas(initJaggedAccessor<ScalarType, 2>(outAlphas, "outAlphas")),
-          mOutLastIds(initJaggedAccessor<int32_t, 1>(outLastIds, "outLastIds")) {}
+          mOutFeatures(initAccessor<ScalarType, 2>(outFeatures, "outFeatures")),
+          mOutAlphas(initAccessor<ScalarType, 2>(outAlphas, "outAlphas")),
+          mOutLastIds(initAccessor<int32_t, 1>(outLastIds, "outLastIds")) {}
 
     /// @brief Write the alpha value for a pixel
     /// @param pixelIndex The index of the pixel
     /// @param alpha The alpha value to write
     __device__ void
     writeAlpha(uint64_t pixelIndex, ScalarType alpha) {
-        mOutAlphas.data()[pixelIndex][0] = alpha;
+        mOutAlphas[pixelIndex][0] = alpha;
     }
 
     /// @brief Write the last ID for a pixel
@@ -95,7 +94,7 @@ struct RasterizeForwardArgs {
     /// @param lastId The last ID to write
     __device__ void
     writeLastId(uint64_t pixelIndex, int32_t lastId) {
-        mOutLastIds.data()[pixelIndex] = lastId;
+        mOutLastIds[pixelIndex] = lastId;
     }
 
     /// @brief Write a chunk of features for a pixel
@@ -108,13 +107,13 @@ struct RasterizeForwardArgs {
     writeFeatureChunk(uint64_t pixelIndex, size_t channelStart, size_t numChannels, F &&f) {
         if constexpr (IS_CHUNKED) {
             for (uint32_t k = 0; k < numChannels; ++k) {
-                mOutFeatures.data()[pixelIndex][channelStart + k] = f(k);
+                mOutFeatures[pixelIndex][channelStart + k] = f(k);
             }
         } else {
             assert(channelStart == 0 && numChannels == NUM_CHANNELS);
 #pragma unroll NUM_CHANNELS
             for (uint32_t k = 0; k < NUM_CHANNELS; ++k) {
-                mOutFeatures.data()[pixelIndex][k] = f(k);
+                mOutFeatures[pixelIndex][k] = f(k);
             }
         }
     }
@@ -378,7 +377,7 @@ getSharedMemRequirements(const size_t numChannels, const size_t tileSize) {
 }
 
 template <typename ScalarType, uint32_t NUM_CHANNELS, uint32_t NUM_SHARED_CHANNELS, bool IS_PACKED>
-std::tuple<fvdb::JaggedTensor, fvdb::JaggedTensor, fvdb::JaggedTensor>
+void
 launchRasterizeForwardKernelWithTemplatedSharedChannels(
     // Gaussian parameters
     const torch::Tensor &means2d,                   // [C, N, 2] or [nnz, 2]
@@ -393,13 +392,13 @@ launchRasterizeForwardKernelWithTemplatedSharedChannels(
     // intersections
     const torch::Tensor &tileOffsets,     // [C, tile_height, tile_width]
     const torch::Tensor &tileGaussianIds, // [n_isects]
-    const std::optional<fvdb::JaggedTensor> &pixelsToRender = std::nullopt,
-    const std::optional<torch::Tensor> &activeTiles         = std::nullopt,
-    const std::optional<torch::Tensor> &tilePixelMask       = std::nullopt,
-    const std::optional<torch::Tensor> &tilePixelCumsum     = std::nullopt,
-    const std::optional<torch::Tensor> &pixelMap            = std::nullopt) {
-    const at::cuda::OptionalCUDAGuard device_guard(device_of(means2d));
-
+    const torch::Tensor &outFeatures,     // [P, NUM_CHANNELS]
+    const torch::Tensor &outAlphas,       // [P, 1]
+    const torch::Tensor &outLastIds,      // [P]
+    const std::optional<torch::Tensor> &activeTiles     = std::nullopt,
+    const std::optional<torch::Tensor> &tilePixelMask   = std::nullopt,
+    const std::optional<torch::Tensor> &tilePixelCumsum = std::nullopt,
+    const std::optional<torch::Tensor> &pixelMap        = std::nullopt) {
     // tileOffsets can be 3D (dense) or 1D (sparse)
     const bool tileOffsetsAreSparse = tileOffsets.dim() == 1;
     if (!tileOffsetsAreSparse) {
@@ -408,38 +407,6 @@ launchRasterizeForwardKernelWithTemplatedSharedChannels(
         TORCH_CHECK_VALUE(tileOffsets.size(1) == renderWindow.tileExtentH(tileSize),
                           "tileOffsets height must match the number of tiles in image size");
     }
-
-    const bool packed = means2d.dim() == 2;
-
-    // Get C from tileOffsets for dense mode (means2d.size(0) is nnz in packed mode)
-    // For sparse mode, C is unused, only used for output sizing for dense mode
-    const uint32_t C        = tileOffsetsAreSparse ? 0 : tileOffsets.size(0); // number of cameras
-    const uint32_t N        = packed ? 0 : means2d.size(1);                   // number of gaussians
-    const uint32_t channels = features.size(-1);
-
-    TORCH_CHECK_VALUE(pixelMap.has_value() == pixelsToRender.has_value(),
-                      "pixelMap and pixelsToRender must be provided together");
-    if (pixelMap.has_value()) {
-        TORCH_CHECK_VALUE(pixelMap.value().size(0) == pixelsToRender.value().numel() / 2,
-                          "pixelMap must have the same number of elements as pixelsToRender");
-    }
-
-    const auto sizes = pixelsToRender.has_value()
-                           ? pixelsToRender.value().lsizes1()
-                           : std::vector<int64_t>{C * renderWindow.pixelCountPerCamera()};
-    std::vector<torch::Tensor> featuresToRenderVec;
-    std::vector<torch::Tensor> alphasToRenderVec;
-    std::vector<torch::Tensor> lastIdsToRenderVec;
-
-    for (const auto &size: sizes) {
-        featuresToRenderVec.push_back(torch::empty({size, channels}, features.options()));
-        alphasToRenderVec.push_back(torch::empty({size, 1}, features.options()));
-        lastIdsToRenderVec.push_back(torch::empty({size}, features.options().dtype(torch::kInt32)));
-    }
-
-    auto outFeatures = fvdb::JaggedTensor(featuresToRenderVec);
-    auto outAlphas   = fvdb::JaggedTensor(alphasToRenderVec);
-    auto outLastIds  = fvdb::JaggedTensor(lastIdsToRenderVec);
 
     auto args = RasterizeForwardArgs<ScalarType, NUM_CHANNELS, NUM_SHARED_CHANNELS, IS_PACKED>(
         means2d,
@@ -486,24 +453,10 @@ launchRasterizeForwardKernelWithTemplatedSharedChannels(
         <<<args.commonArgs.getGridDim(), args.commonArgs.getBlockDim(), sharedMem, stream>>>(args);
 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    // In dense mode, we need to reshape the output tensors to the original image size
-    // because they are packed into a single JaggedTensor so that the output code is the same
-    // for dense and sparse modes.
-    if (!args.commonArgs.mIsSparse) {
-        outFeatures = fvdb::JaggedTensor(outFeatures.jdata().view(
-            {C, args.commonArgs.renderHeight(), args.commonArgs.renderWidth(), channels}));
-        outAlphas   = fvdb::JaggedTensor(outAlphas.jdata().view(
-            {C, args.commonArgs.renderHeight(), args.commonArgs.renderWidth(), 1}));
-        outLastIds  = fvdb::JaggedTensor(outLastIds.jdata().view(
-            {C, args.commonArgs.renderHeight(), args.commonArgs.renderWidth()}));
-    }
-
-    return std::make_tuple(outFeatures, outAlphas, outLastIds);
 }
 
 template <typename ScalarType, uint32_t NUM_CHANNELS, bool IS_PACKED>
-std::tuple<fvdb::JaggedTensor, fvdb::JaggedTensor, fvdb::JaggedTensor>
+void
 launchRasterizeForwardKernel(
     // Gaussian parameters
     const torch::Tensor &means2d,                   // [C, N, 2] or [nnz, 2]
@@ -518,16 +471,17 @@ launchRasterizeForwardKernel(
     // intersections
     const torch::Tensor &tileOffsets,     // [C, tile_height, tile_width]
     const torch::Tensor &tileGaussianIds, // [n_isects]
-    const int64_t numSharedChannelsOverride                 = -1,
-    const std::optional<fvdb::JaggedTensor> &pixelsToRender = std::nullopt,
-    const std::optional<torch::Tensor> &activeTiles         = std::nullopt,
-    const std::optional<torch::Tensor> &tilePixelMask       = std::nullopt,
-    const std::optional<torch::Tensor> &tilePixelCumsum     = std::nullopt,
-    const std::optional<torch::Tensor> &pixelMap            = std::nullopt) {
+    const int64_t numSharedChannelsOverride,
+    const torch::Tensor &outFeatures,     // [P, NUM_CHANNELS]
+    const torch::Tensor &outAlphas,       // [P, 1]
+    const torch::Tensor &outLastIds,      // [P]
+    const std::optional<torch::Tensor> &activeTiles     = std::nullopt,
+    const std::optional<torch::Tensor> &tilePixelMask   = std::nullopt,
+    const std::optional<torch::Tensor> &tilePixelCumsum = std::nullopt,
+    const std::optional<torch::Tensor> &pixelMap        = std::nullopt) {
     const at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
 
-    auto callWithSharedChannels = [&](size_t numSharedChannels)
-        -> std::tuple<fvdb::JaggedTensor, fvdb::JaggedTensor, fvdb::JaggedTensor> {
+    auto callWithSharedChannels = [&](size_t numSharedChannels) {
         if (numSharedChannels == NUM_CHANNELS) {
             return launchRasterizeForwardKernelWithTemplatedSharedChannels<ScalarType,
                                                                            NUM_CHANNELS,
@@ -543,7 +497,9 @@ launchRasterizeForwardKernel(
                 tileSize,
                 tileOffsets,
                 tileGaussianIds,
-                pixelsToRender,
+                outFeatures,
+                outAlphas,
+                outLastIds,
                 activeTiles,
                 tilePixelMask,
                 tilePixelCumsum,
@@ -563,7 +519,9 @@ launchRasterizeForwardKernel(
                 tileSize,
                 tileOffsets,
                 tileGaussianIds,
-                pixelsToRender,
+                outFeatures,
+                outAlphas,
+                outLastIds,
                 activeTiles,
                 tilePixelMask,
                 tilePixelCumsum,
@@ -583,7 +541,9 @@ launchRasterizeForwardKernel(
                 tileSize,
                 tileOffsets,
                 tileGaussianIds,
-                pixelsToRender,
+                outFeatures,
+                outAlphas,
+                outLastIds,
                 activeTiles,
                 tilePixelMask,
                 tilePixelCumsum,
@@ -603,7 +563,9 @@ launchRasterizeForwardKernel(
                 tileSize,
                 tileOffsets,
                 tileGaussianIds,
-                pixelsToRender,
+                outFeatures,
+                outAlphas,
+                outLastIds,
                 activeTiles,
                 tilePixelMask,
                 tilePixelCumsum,
@@ -635,7 +597,7 @@ launchRasterizeForwardKernel(
 }
 
 template <typename ScalarType, uint32_t NUM_CHANNELS, uint32_t NUM_SHARED_CHANNELS, bool IS_PACKED>
-std::tuple<fvdb::JaggedTensor, fvdb::JaggedTensor, fvdb::JaggedTensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 launchRasterizeForwardKernels(
     // Gaussian parameters
     const torch::Tensor &means2d,                   // [C, N, 2] or [nnz, 2]
@@ -648,58 +610,28 @@ launchRasterizeForwardKernels(
     const RenderWindow2D &renderWindow,
     const uint32_t tileSize,
     // intersections
-    const torch::Tensor &tileOffsets,     // [C, tile_height, tile_width]
-    const torch::Tensor &tileGaussianIds, // [n_isects]
-    const std::optional<fvdb::JaggedTensor> &pixelsToRender = std::nullopt,
-    const std::optional<torch::Tensor> &activeTiles         = std::nullopt,
-    const std::optional<torch::Tensor> &tilePixelMask       = std::nullopt,
-    const std::optional<torch::Tensor> &tilePixelCumsum     = std::nullopt,
-    const std::optional<torch::Tensor> &pixelMap            = std::nullopt) {
+    const torch::Tensor &tileOffsets,    // [C, tile_height, tile_width]
+    const torch::Tensor &tileGaussianIds // [n_isects]
+) {
     TORCH_CHECK_VALUE(tileOffsets.dim() == 3, "tileOffsets must be 3D [C, TH, TW]");
     TORCH_CHECK_VALUE(tileOffsets.size(2) == renderWindow.tileExtentW(tileSize),
                       "tileOffsets width must match the number of tiles in image size");
     TORCH_CHECK_VALUE(tileOffsets.size(1) == renderWindow.tileExtentH(tileSize),
                       "tileOffsets height must match the number of tiles in image size");
 
-    const bool packed = means2d.dim() == 2;
-
-    const uint32_t C        = tileOffsets.size(0);          // number of cameras
-    const uint32_t N        = packed ? 0 : means2d.size(1); // number of gaussians
-    const uint32_t channels = features.size(-1);
-
-    const int64_t tileExtentH = renderWindow.tileExtentH(tileSize);
-    const int64_t tileExtentW = renderWindow.tileExtentW(tileSize);
-
-    TORCH_CHECK_VALUE(pixelMap.has_value() == pixelsToRender.has_value(),
-                      "pixelMap and pixelsToRender must be provided together");
-    if (pixelMap.has_value()) {
-        TORCH_CHECK_VALUE(pixelMap.value().size(0) == pixelsToRender.value().numel() / 2,
-                          "pixelMap must have the same number of elements as pixelsToRender");
-    }
-
-    const auto sizes = pixelsToRender.has_value()
-                           ? pixelsToRender.value().lsizes1()
-                           : std::vector<int64_t>{C * renderWindow.pixelCountPerCamera()};
-    std::vector<torch::Tensor> featuresToRenderVec;
-    std::vector<torch::Tensor> alphasToRenderVec;
-    std::vector<torch::Tensor> lastIdsToRenderVec;
-
-    for (const auto &size: sizes) {
-        featuresToRenderVec.push_back(torch::empty({size, channels}, features.options()));
-        alphasToRenderVec.push_back(torch::empty({size, 1}, features.options()));
-        lastIdsToRenderVec.push_back(torch::empty({size}, features.options().dtype(torch::kInt32)));
-    }
-
-    auto outFeatures = fvdb::JaggedTensor(featuresToRenderVec);
-    auto outAlphas   = fvdb::JaggedTensor(alphasToRenderVec);
-    auto outLastIds  = fvdb::JaggedTensor(lastIdsToRenderVec);
-
-    auto isSparse                = activeTiles.has_value();
+    const int64_t C              = tileOffsets.size(0);
+    const int64_t tileExtentH    = renderWindow.tileExtentH(tileSize);
+    const int64_t tileExtentW    = renderWindow.tileExtentW(tileSize);
     const int64_t tilesPerCamera = tileExtentH * tileExtentW;
-    const int64_t tileCount      = isSparse ? activeTiles.value().size(0) : C * tilesPerCamera;
+    const int64_t tileCount      = C * tilesPerCamera;
     // Full-width tile rows match image conversion and loss ownership for 16x16 raster tiles.
-    // Sparse active-tile lists retain their flat partition; empty images need nonzero alignment.
-    const int64_t tileAlignment = isSparse || tileCount == 0 ? 1 : tileExtentW;
+    const int64_t tileAlignment = tileCount == 0 ? 1 : tileExtentW;
+
+    const int64_t numPixels   = C * renderWindow.height * renderWindow.width;
+    const auto opts           = features.options();
+    torch::Tensor outFeatures = torch::empty({numPixels, features.size(-1)}, opts);
+    torch::Tensor outAlphas   = torch::empty({numPixels, 1}, opts);
+    torch::Tensor outLastIds  = torch::empty({numPixels}, opts.dtype(torch::kInt32));
 
     for (const auto deviceId: c10::irange(c10::cuda::device_count())) {
         C10_CUDA_CHECK(cudaSetDevice(deviceId));
@@ -724,11 +656,7 @@ launchRasterizeForwardKernels(
                     tileGaussianIds,
                     outFeatures,
                     outAlphas,
-                    outLastIds,
-                    activeTiles,
-                    tilePixelMask,
-                    tilePixelCumsum,
-                    pixelMap);
+                    outLastIds);
 
             // Thread blocks cooperatively cache a tile of Gaussians in shared memory.
             // The chunked path uses a stride of NUM_SHARED_CHANNELS in the cache; mirror the
@@ -763,18 +691,6 @@ launchRasterizeForwardKernels(
     }
 
     mergeStreams();
-
-    // In dense mode, we need to reshape the output tensors to the original image size
-    // because they are packed into a single JaggedTensor so that the output code is the same
-    // for dense and sparse modes.
-    if (!isSparse) {
-        outFeatures = fvdb::JaggedTensor(
-            outFeatures.jdata().view({C, renderWindow.height, renderWindow.width, channels}));
-        outAlphas = fvdb::JaggedTensor(
-            outAlphas.jdata().view({C, renderWindow.height, renderWindow.width, 1}));
-        outLastIds = fvdb::JaggedTensor(
-            outLastIds.jdata().view({C, renderWindow.height, renderWindow.width}));
-    }
 
     return std::make_tuple(outFeatures, outAlphas, outLastIds);
 }
@@ -831,40 +747,52 @@ dispatchRasterizeScreenSpaceGaussiansFwd<torch::kCUDA>(
     const at::optional<torch::Tensor> &masks        // [C, tile_height, tile_width] bool
 ) {
     FVDB_FUNC_RANGE();
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(means2d));
     const uint32_t channels = features.size(-1);
     const bool isPacked     = means2d.dim() == 2;
 
-#define CALL_FWD_CUDA(N)                                                                        \
-    case N: {                                                                                   \
-        if (isPacked) {                                                                         \
-            auto [outFeatures, outAlphas, outLastIds] =                                         \
-                launchRasterizeForwardKernel<float, N, true>(means2d,                           \
-                                                             conics,                            \
-                                                             features,                          \
-                                                             opacities,                         \
-                                                             backgrounds,                       \
-                                                             masks,                             \
-                                                             renderWindow,                      \
-                                                             tileSize,                          \
-                                                             tileOffsets,                       \
-                                                             tileGaussianIds,                   \
-                                                             numSharedChannelsOverride);        \
-            return std::make_tuple(outFeatures.jdata(), outAlphas.jdata(), outLastIds.jdata()); \
-        } else {                                                                                \
-            auto [outFeatures, outAlphas, outLastIds] =                                         \
-                launchRasterizeForwardKernel<float, N, false>(means2d,                          \
-                                                              conics,                           \
-                                                              features,                         \
-                                                              opacities,                        \
-                                                              backgrounds,                      \
-                                                              masks,                            \
-                                                              renderWindow,                     \
-                                                              tileSize,                         \
-                                                              tileOffsets,                      \
-                                                              tileGaussianIds,                  \
-                                                              numSharedChannelsOverride);       \
-            return std::make_tuple(outFeatures.jdata(), outAlphas.jdata(), outLastIds.jdata()); \
-        }                                                                                       \
+    TORCH_CHECK_VALUE(tileOffsets.dim() == 3, "tileOffsets must be 3D [C, TH, TW]");
+    const int64_t C           = tileOffsets.size(0);
+    const int64_t numPixels   = C * renderWindow.height * renderWindow.width;
+    const auto opts           = features.options();
+    torch::Tensor outFeatures = torch::empty({numPixels, features.size(-1)}, opts);
+    torch::Tensor outAlphas   = torch::empty({numPixels, 1}, opts);
+    torch::Tensor outLastIds  = torch::empty({numPixels}, opts.dtype(torch::kInt32));
+
+#define CALL_FWD_CUDA(N)                                                             \
+    case N: {                                                                        \
+        if (isPacked) {                                                              \
+            launchRasterizeForwardKernel<float, N, true>(means2d,                    \
+                                                         conics,                     \
+                                                         features,                   \
+                                                         opacities,                  \
+                                                         backgrounds,                \
+                                                         masks,                      \
+                                                         renderWindow,               \
+                                                         tileSize,                   \
+                                                         tileOffsets,                \
+                                                         tileGaussianIds,            \
+                                                         numSharedChannelsOverride,  \
+                                                         outFeatures,                \
+                                                         outAlphas,                  \
+                                                         outLastIds);                \
+        } else {                                                                     \
+            launchRasterizeForwardKernel<float, N, false>(means2d,                   \
+                                                          conics,                    \
+                                                          features,                  \
+                                                          opacities,                 \
+                                                          backgrounds,               \
+                                                          masks,                     \
+                                                          renderWindow,              \
+                                                          tileSize,                  \
+                                                          tileOffsets,               \
+                                                          tileGaussianIds,           \
+                                                          numSharedChannelsOverride, \
+                                                          outFeatures,               \
+                                                          outAlphas,                 \
+                                                          outLastIds);               \
+        }                                                                            \
+        break;                                                                       \
     }
 
     // Make channels a compile time constant and do everything in register space
@@ -895,6 +823,7 @@ dispatchRasterizeScreenSpaceGaussiansFwd<torch::kCUDA>(
         CALL_FWD_CUDA(513)
     default: AT_ERROR("Unsupported number of channels: ", channels);
     }
+    return std::make_tuple(outFeatures, outAlphas, outLastIds);
 }
 
 template <>
@@ -921,35 +850,31 @@ dispatchRasterizeScreenSpaceGaussiansFwd<torch::kPrivateUse1>(
     const uint32_t channels = features.size(-1);
     const bool isPacked     = means2d.dim() == 2;
 
-#define CALL_FWD_PRIVATEUSE1(N)                                                                 \
-    case N: {                                                                                   \
-        if (isPacked) {                                                                         \
-            auto [outFeatures, outAlphas, outLastIds] =                                         \
-                launchRasterizeForwardKernels<float, N, N, true>(means2d,                       \
-                                                                 conics,                        \
-                                                                 features,                      \
-                                                                 opacities,                     \
-                                                                 backgrounds,                   \
-                                                                 masks,                         \
-                                                                 renderWindow,                  \
-                                                                 tileSize,                      \
-                                                                 tileOffsets,                   \
-                                                                 tileGaussianIds);              \
-            return std::make_tuple(outFeatures.jdata(), outAlphas.jdata(), outLastIds.jdata()); \
-        } else {                                                                                \
-            auto [outFeatures, outAlphas, outLastIds] =                                         \
-                launchRasterizeForwardKernels<float, N, N, false>(means2d,                      \
-                                                                  conics,                       \
-                                                                  features,                     \
-                                                                  opacities,                    \
-                                                                  backgrounds,                  \
-                                                                  masks,                        \
-                                                                  renderWindow,                 \
-                                                                  tileSize,                     \
-                                                                  tileOffsets,                  \
-                                                                  tileGaussianIds);             \
-            return std::make_tuple(outFeatures.jdata(), outAlphas.jdata(), outLastIds.jdata()); \
-        }                                                                                       \
+#define CALL_FWD_PRIVATEUSE1(N)                                                        \
+    case N: {                                                                          \
+        if (isPacked) {                                                                \
+            return launchRasterizeForwardKernels<float, N, N, true>(means2d,           \
+                                                                    conics,            \
+                                                                    features,          \
+                                                                    opacities,         \
+                                                                    backgrounds,       \
+                                                                    masks,             \
+                                                                    renderWindow,      \
+                                                                    tileSize,          \
+                                                                    tileOffsets,       \
+                                                                    tileGaussianIds);  \
+        } else {                                                                       \
+            return launchRasterizeForwardKernels<float, N, N, false>(means2d,          \
+                                                                     conics,           \
+                                                                     features,         \
+                                                                     opacities,        \
+                                                                     backgrounds,      \
+                                                                     masks,            \
+                                                                     renderWindow,     \
+                                                                     tileSize,         \
+                                                                     tileOffsets,      \
+                                                                     tileGaussianIds); \
+        }                                                                              \
     }
 
     // Make channels a compile time constant and do everything in register space
@@ -1025,46 +950,69 @@ dispatchRasterizeScreenSpaceGaussiansSparseFwd<torch::kCUDA>(
     const at::optional<torch::Tensor> &backgrounds,
     const at::optional<torch::Tensor> &masks) {
     FVDB_FUNC_RANGE();
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(means2d));
     const uint32_t channels = features.size(-1);
     const bool isPacked     = means2d.dim() == 2;
 
-#define CALL_FWD_SPARSE_CUDA(N)                                                             \
-    case N: {                                                                               \
-        if (isPacked) {                                                                     \
-            return launchRasterizeForwardKernel<float, N, true>(means2d,                    \
-                                                                conics,                     \
-                                                                features,                   \
-                                                                opacities,                  \
-                                                                backgrounds,                \
-                                                                masks,                      \
-                                                                renderWindow,               \
-                                                                tileSize,                   \
-                                                                tileOffsets,                \
-                                                                tileGaussianIds,            \
-                                                                numSharedChannelsOverride,  \
-                                                                pixelsToRender,             \
-                                                                activeTiles,                \
-                                                                tilePixelMask,              \
-                                                                tilePixelCumsum,            \
-                                                                pixelMap);                  \
-        } else {                                                                            \
-            return launchRasterizeForwardKernel<float, N, false>(means2d,                   \
-                                                                 conics,                    \
-                                                                 features,                  \
-                                                                 opacities,                 \
-                                                                 backgrounds,               \
-                                                                 masks,                     \
-                                                                 renderWindow,              \
-                                                                 tileSize,                  \
-                                                                 tileOffsets,               \
-                                                                 tileGaussianIds,           \
-                                                                 numSharedChannelsOverride, \
-                                                                 pixelsToRender,            \
-                                                                 activeTiles,               \
-                                                                 tilePixelMask,             \
-                                                                 tilePixelCumsum,           \
-                                                                 pixelMap);                 \
-        }                                                                                   \
+    TORCH_CHECK_VALUE(pixelMap.size(0) == pixelsToRender.numel() / 2,
+                      "pixelMap must have the same number of elements as pixelsToRender");
+    const auto sizes = pixelsToRender.lsizes1();
+    std::vector<torch::Tensor> featuresToRenderVec;
+    std::vector<torch::Tensor> alphasToRenderVec;
+    std::vector<torch::Tensor> lastIdsToRenderVec;
+
+    for (const auto &size: sizes) {
+        featuresToRenderVec.push_back(torch::empty({size, channels}, features.options()));
+        alphasToRenderVec.push_back(torch::empty({size, 1}, features.options()));
+        lastIdsToRenderVec.push_back(torch::empty({size}, features.options().dtype(torch::kInt32)));
+    }
+
+    auto outFeatures = fvdb::JaggedTensor(featuresToRenderVec);
+    auto outAlphas   = fvdb::JaggedTensor(alphasToRenderVec);
+    auto outLastIds  = fvdb::JaggedTensor(lastIdsToRenderVec);
+
+#define CALL_FWD_SPARSE_CUDA(N)                                                      \
+    case N: {                                                                        \
+        if (isPacked) {                                                              \
+            launchRasterizeForwardKernel<float, N, true>(means2d,                    \
+                                                         conics,                     \
+                                                         features,                   \
+                                                         opacities,                  \
+                                                         backgrounds,                \
+                                                         masks,                      \
+                                                         renderWindow,               \
+                                                         tileSize,                   \
+                                                         tileOffsets,                \
+                                                         tileGaussianIds,            \
+                                                         numSharedChannelsOverride,  \
+                                                         outFeatures.jdata(),        \
+                                                         outAlphas.jdata(),          \
+                                                         outLastIds.jdata(),         \
+                                                         activeTiles,                \
+                                                         tilePixelMask,              \
+                                                         tilePixelCumsum,            \
+                                                         pixelMap);                  \
+        } else {                                                                     \
+            launchRasterizeForwardKernel<float, N, false>(means2d,                   \
+                                                          conics,                    \
+                                                          features,                  \
+                                                          opacities,                 \
+                                                          backgrounds,               \
+                                                          masks,                     \
+                                                          renderWindow,              \
+                                                          tileSize,                  \
+                                                          tileOffsets,               \
+                                                          tileGaussianIds,           \
+                                                          numSharedChannelsOverride, \
+                                                          outFeatures.jdata(),       \
+                                                          outAlphas.jdata(),         \
+                                                          outLastIds.jdata(),        \
+                                                          activeTiles,               \
+                                                          tilePixelMask,             \
+                                                          tilePixelCumsum,           \
+                                                          pixelMap);                 \
+        }                                                                            \
+        break;                                                                       \
     }
 
     // Make channels a compile time constant and do everything in register space
@@ -1095,6 +1043,7 @@ dispatchRasterizeScreenSpaceGaussiansSparseFwd<torch::kCUDA>(
         CALL_FWD_SPARSE_CUDA(513)
     default: AT_ERROR("Unsupported number of channels: ", channels);
     }
+    return std::make_tuple(outFeatures, outAlphas, outLastIds);
 }
 
 template <>
@@ -1163,7 +1112,7 @@ rasterizeScreenSpaceGaussiansFwd(const torch::Tensor &means2d,
     TORCH_CHECK_VALUE(tileOffsets.scalar_type() == torch::kInt64,
                       "tileOffsets must have dtype int64");
     const RenderWindow2D renderWindow{imageWidth, imageHeight, imageOriginW, imageOriginH};
-    return FVDB_DISPATCH_KERNEL(means2d.device(), [&]() {
+    auto [outFeatures, outAlphas, outLastIds] = FVDB_DISPATCH_KERNEL(means2d.device(), [&]() {
         return dispatchRasterizeScreenSpaceGaussiansFwd<DeviceTag>(means2d,
                                                                    conics,
                                                                    features,
@@ -1176,6 +1125,11 @@ rasterizeScreenSpaceGaussiansFwd(const torch::Tensor &means2d,
                                                                    backgrounds,
                                                                    masks);
     });
+
+    const int64_t C = tileOffsets.size(0);
+    return {outFeatures.view({C, imageHeight, imageWidth, features.size(-1)}),
+            outAlphas.view({C, imageHeight, imageWidth, 1}),
+            outLastIds.view({C, imageHeight, imageWidth})};
 }
 
 std::tuple<fvdb::JaggedTensor, fvdb::JaggedTensor, fvdb::JaggedTensor>
