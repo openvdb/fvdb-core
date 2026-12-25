@@ -15,6 +15,21 @@ namespace fvdb {
 namespace detail {
 namespace ops {
 
+/// @brief Coordinate of the coarse voxel that contains @p fineIjk: the per-axis floor of
+/// fineIjk / factor, for a positive factor. Integer arithmetic keeps it exact for every coordinate,
+/// independent of the feature dtype. The division is 32-bit, unlike ConvolutionGeometry::floorDiv,
+/// because this runs once per voxel and channel.
+__hostdev__ inline nanovdb::Coord
+parentCoord(const nanovdb::Coord &fineIjk, const nanovdb::Coord &factor) {
+    nanovdb::Coord coarseIjk;
+    for (int axis = 0; axis < 3; axis += 1) {
+        const int32_t quotient  = fineIjk[axis] / factor[axis];
+        const int32_t remainder = fineIjk[axis] % factor[axis];
+        coarseIjk[axis]         = remainder < 0 ? quotient - 1 : quotient;
+    }
+    return coarseIjk;
+}
+
 template <typename Dtype, template <typename T, int32_t D> typename TensorAccessor>
 __hostdev__ inline void
 upsampleNearestVoxelCallback(int32_t batchIdx,
@@ -42,12 +57,8 @@ upsampleNearestVoxelCallback(int32_t batchIdx,
         return;
     }
 
-    const nanovdb::Coord fineIjk = fineLeaf.offsetToGlobalCoord(voxelIdx);
-    const nanovdb::Coord coarseIjk =
-        nanovdb::math::Vec3<Dtype>((Dtype)fineIjk[0] / (Dtype)upsamplingFactor[0],
-                                   (Dtype)fineIjk[1] / (Dtype)upsamplingFactor[1],
-                                   (Dtype)fineIjk[2] / (Dtype)upsamplingFactor[2])
-            .floor();
+    const nanovdb::Coord fineIjk   = fineLeaf.offsetToGlobalCoord(voxelIdx);
+    const nanovdb::Coord coarseIjk = parentCoord(fineIjk, upsamplingFactor);
     const int64_t coarseIndex =
         coarseGridAcc.getValue(coarseIjk) - static_cast<int64_t>(1) + coarseBaseOffset;
     const int64_t fineIndex = fineVoxelIndex - 1 + fineBaseOffset;
@@ -87,12 +98,8 @@ upsampleNearestBackwardsVoxelCallback(int32_t batchIdx,
         return;
     }
 
-    const nanovdb::Coord fineIjk = fineLeaf.offsetToGlobalCoord(voxelIdx);
-    const nanovdb::Coord coarseIjk =
-        nanovdb::math::Vec3<Dtype>((Dtype)fineIjk[0] / (Dtype)upsamplingFactor[0],
-                                   (Dtype)fineIjk[1] / (Dtype)upsamplingFactor[1],
-                                   (Dtype)fineIjk[2] / (Dtype)upsamplingFactor[2])
-            .floor();
+    const nanovdb::Coord fineIjk   = fineLeaf.offsetToGlobalCoord(voxelIdx);
+    const nanovdb::Coord coarseIjk = parentCoord(fineIjk, upsamplingFactor);
     const int64_t coarseIndex =
         coarseGridAcc.getValue(coarseIjk) - static_cast<int64_t>(1) + coarseBaseOffset;
     const int64_t fineIndex = fineVoxelIndex - 1 + fineBaseOffset;
