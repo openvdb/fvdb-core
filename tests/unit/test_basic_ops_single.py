@@ -788,7 +788,7 @@ class TestBasicOpsSingle(unittest.TestCase):
             vox_size = 0.01
             grid = Grid.from_nearest_voxels_to_points(p, vox_size, (0.0, 0.0, 0.0))
 
-            feats = torch.randn(grid.num_voxels, 32).to(p)
+            feats = torch.randn(grid.num_voxels, 32).to(device, dtype)
             feats.requires_grad = True
 
             mask = torch.ones(grid.num_voxels, dtype=torch.bool).to(device)
@@ -840,7 +840,7 @@ class TestBasicOpsSingle(unittest.TestCase):
 
             grid = Grid.from_nearest_voxels_to_points(p, vox_size, (0.0, 0.0, 0.0))
 
-            feats = torch.randn(grid.num_voxels, 32).to(p)
+            feats = torch.randn(grid.num_voxels, 32).to(device, dtype)
             feats.requires_grad = True
 
             mask = torch.rand(grid.num_voxels).to(device) > 0.5

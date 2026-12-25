@@ -17,6 +17,9 @@ fVDB Version History
   CUDA 12.6 through 13.4 headers compile the unpatched code.
 - **CCCL 3.6** CUDA sources include the specific CUB headers they use instead of `<cub/cub.cuh>`, which CCCL 3.6
   warns about and fVDB's `-Werror` turns into a build error.
+- **`refine` parent lookup** `Grid.refine` and `GridBatch.refine` now read the right parent voxel for every feature
+  dtype, forward and backward. Parent coordinates were computed in the feature dtype, which was silently wrong in
+  bfloat16 and float16 at negative and large coordinates, and in float32 beyond 2^24.
 
 ## Version 0.7.0 - December 2, 2026
 

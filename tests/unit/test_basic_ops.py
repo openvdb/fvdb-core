@@ -825,7 +825,7 @@ class TestBasicOps(unittest.TestCase):
             vox_size = 0.01
             grid = GridBatch.from_nearest_voxels_to_points(fvdb.JaggedTensor(p), voxel_sizes=vox_size, origins=0)
 
-            feats = torch.randn(grid.total_voxels, 32).to(p)
+            feats = torch.randn(grid.total_voxels, 32).to(device, dtype)
             feats.requires_grad = True
 
             mask = torch.ones(grid.total_voxels, dtype=torch.bool).to(device)
@@ -856,6 +856,34 @@ class TestBasicOps(unittest.TestCase):
 
             self.assertTrue(torch.all(feats_grad_thru_subdiv == feats.grad))
 
+    @parameterized.expand(all_device_dtype_combos + bfloat16_combos + [["cpu", torch.float16], ["cpu", torch.bfloat16]])
+    def test_refine_parent_is_exact(self, device, dtype):
+        # Negative coordinates, and coordinates past the exact integer range of bfloat16 (2^8),
+        # float16 (2^11) and float32 (2^24).
+        starts = (-20_000_003, -3000, -300, -9, 0, 300, 3000, 20_000_003)
+        x = torch.cat([torch.arange(s, s + 9, dtype=torch.int32, device=device) for s in starts])
+        ijk = torch.stack([x, -x, x.roll(9)], dim=1)
+        coarse = GridBatch.from_ijk(fvdb.JaggedTensor([ijk, ijk[::3]]))
+
+        for factor in (2, 3, (4, 3, 2)):
+            fine = coarse.refined_grid(factor)
+            factor_vec = torch.tensor(factor, device=device).expand(3)
+            parent_ijk = torch.div(fine.ijk.jdata, factor_vec, rounding_mode="floor").to(torch.int32)
+            parent = coarse.ijk_to_index(fine.ijk.jagged_like(parent_ijk), cumulative=True).jdata
+            self.assertTrue(torch.all(parent >= 0))
+
+            feats = torch.randn(coarse.total_voxels, 4, device=device).to(dtype).requires_grad_(True)
+            refined, _ = coarse.refine(factor, coarse.jagged_like(feats), fine_grid=fine)
+            self.assertEqual(refined.jdata.dtype, dtype)
+            self.assertTrue(torch.equal(refined.jdata, feats[parent]))
+
+            # Small integer weights, so each parent's sum over its children is exact in every dtype.
+            weights = torch.randint(0, 4, refined.jdata.shape, device=device)
+            refined.jdata.backward(weights.to(dtype))
+            expected = torch.zeros(feats.shape, dtype=torch.int64, device=device).index_add_(0, parent, weights)
+            assert feats.grad is not None  # Removes type errors with .grad
+            self.assertTrue(torch.equal(feats.grad, expected.to(dtype)))
+
     @parameterized.expand(all_device_dtype_combos + bfloat16_combos)
     def test_refine_with_mask(self, device, dtype):
         p = torch.randn(100, 3, device=device, dtype=torch.float)
@@ -874,7 +902,7 @@ class TestBasicOps(unittest.TestCase):
 
             grid = GridBatch.from_nearest_voxels_to_points(fvdb.JaggedTensor(p), voxel_sizes=vox_size, origins=0)
 
-            feats = torch.randn(grid.total_voxels, 32).to(p)
+            feats = torch.randn(grid.total_voxels, 32).to(device, dtype)
             feats.requires_grad = True
 
             mask = torch.rand(grid.total_voxels).to(device) > 0.5
