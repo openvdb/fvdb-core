@@ -62,6 +62,19 @@ class TestBasicOps(unittest.TestCase):
         self.assertEqual(grids.world_to_voxel_matrices.shape, (0, 4, 4))
 
     @parameterized.expand(["cuda", "cpu"])
+    def test_coarsen_grid_of_empty_batch(self, device):
+        empty = GridBatch.from_zero_grids(device=device)
+        # Call the binding directly because coarsened_grid validates factors in Python.
+        with self.assertRaisesRegex(ValueError, "list of 3 integers"):
+            fvdb._fvdb_cpp.coarsen_grid(empty.data, [2, 2])
+        with self.assertRaisesRegex(ValueError, "strictly positive"):
+            fvdb._fvdb_cpp.coarsen_grid(empty.data, [2, 2, 0])
+
+        result = fvdb._fvdb_cpp.coarsen_grid(empty.data, [2, 2, 2])
+        self.assertEqual(result.grid_count, 0)
+        self.assertEqual(result.device, empty.device)
+
+    @parameterized.expand(["cuda", "cpu"])
     def test_building_zero_voxels_constructor(self, device):
         expected_voxel_sizes = torch.tensor([[1.0, 1.0, 1.0]], device=device)
         expected_origins = torch.tensor([[0.0, 0.0, 0.0]], device=device)

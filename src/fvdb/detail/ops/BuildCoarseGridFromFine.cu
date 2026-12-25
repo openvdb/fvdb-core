@@ -142,6 +142,9 @@ buildCoarseGridFromFine(const GridBatchData &fineGridBatch, const nanovdb::Coord
                               std::to_string(branchingFactor[1]) + ", " +
                               std::to_string(branchingFactor[2]) + "]");
     }
+    if (fineGridBatch.batchSize() == 0) {
+        return makeEmptyGridBatchData(fineGridBatch.device());
+    }
     std::vector<nanovdb::Vec3d> coarseVoxS, coarseVoxO;
     coarseVoxS.reserve(fineGridBatch.batchSize());
     coarseVoxO.reserve(fineGridBatch.batchSize());

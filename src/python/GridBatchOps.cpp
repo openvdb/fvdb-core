@@ -660,9 +660,6 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "coarsen_grid",
         [](const GBI &grid, const std::vector<int32_t> &factor) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
             return ops::buildCoarseGridFromFine(grid, vecToCoord(factor));
         },
         py::arg("grid"),
