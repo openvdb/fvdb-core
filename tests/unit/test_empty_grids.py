@@ -101,6 +101,25 @@ class TestBasicOps(unittest.TestCase):
         self.assertEqual(result.device, empty.device)
 
     @parameterized.expand(["cuda", "cpu"])
+    def test_dilate_grid_of_empty_batch(self, device):
+        """Only an empty dilation list matches a batch of zero grids."""
+        empty = GridBatch.from_zero_grids(device=device)
+        for dilation in ([0], [1]):
+            with self.subTest(dilation=dilation), self.assertRaisesRegex(ValueError, "same size as batch size"):
+                fvdb._fvdb_cpp.dilate_grid(empty.data, dilation)
+
+        result = fvdb._fvdb_cpp.dilate_grid(empty.data, [])
+        self.assertEqual(result.grid_count, 0)
+        self.assertEqual(result.device, empty.device)
+
+    @parameterized.expand(["cuda", "cpu"])
+    def test_dilate_grid_rejects_negative_radius_on_zero_voxel_grid(self, device):
+        """A grid with zero voxels still requires a non-negative radius."""
+        grid = GridBatch.from_zero_voxels(device=device)
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            fvdb._fvdb_cpp.dilate_grid(grid.data, [-1])
+
+    @parameterized.expand(["cuda", "cpu"])
     def test_building_zero_voxels_constructor(self, device):
         expected_voxel_sizes = torch.tensor([[1.0, 1.0, 1.0]], device=device)
         expected_origins = torch.tensor([[0.0, 0.0, 0.0]], device=device)

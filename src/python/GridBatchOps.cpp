@@ -738,9 +738,6 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "dilate_grid",
         [](const GBI &grid, const std::vector<int64_t> &dilation) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
             return ops::dilateGrid(grid, dilation);
         },
         py::arg("grid"),
