@@ -660,9 +660,6 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "coarsen_grid",
         [](const GBI &grid, const std::vector<int32_t> &factor) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
             return ops::buildCoarseGridFromFine(grid, vecToCoord(factor));
         },
         py::arg("grid"),
@@ -673,9 +670,6 @@ bind_grid_batch_ops(py::module &m) {
         [](const GBI &grid,
            const std::vector<int32_t> &factor,
            std::optional<fvdb::JaggedTensor> mask) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
             return ops::buildFineGridFromCoarse(grid, vecToCoord(factor), mask);
         },
         py::arg("grid"),
@@ -685,9 +679,8 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "dual_grid",
         [](const GBI &grid, bool excludeBorder) {
-            // The dual grid lives on the corner lattice: swap primal/dual transforms. Unlike the
-            // sibling topology bindings, there is deliberately no empty-batch early return here:
-            // buildPaddedGrid validates its arguments first, then returns an empty batch itself.
+            // The dual grid lives on the corner lattice, so swap the primal and dual transforms.
+            // buildPaddedGrid validates its arguments before handling an empty batch.
             return ops::buildPaddedGrid(grid, 0, 1, excludeBorder, /*dualTransform=*/true);
         },
         py::arg("grid"),
@@ -744,9 +737,6 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "dilate_grid",
         [](const GBI &grid, const std::vector<int64_t> &dilation) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
             return ops::dilateGrid(grid, dilation);
         },
         py::arg("grid"),
