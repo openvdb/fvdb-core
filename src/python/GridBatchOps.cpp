@@ -679,9 +679,8 @@ bind_grid_batch_ops(py::module &m) {
     m.def(
         "dual_grid",
         [](const GBI &grid, bool excludeBorder) {
-            // The dual grid lives on the corner lattice: swap primal/dual transforms. Unlike the
-            // sibling topology bindings, there is deliberately no empty-batch early return here:
-            // buildPaddedGrid validates its arguments first, then returns an empty batch itself.
+            // The dual grid lives on the corner lattice, so swap the primal and dual transforms.
+            // buildPaddedGrid validates its arguments before handling an empty batch.
             return ops::buildPaddedGrid(grid, 0, 1, excludeBorder, /*dualTransform=*/true);
         },
         py::arg("grid"),

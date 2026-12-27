@@ -676,6 +676,7 @@ class TestBatchedTopologyBuilder(unittest.TestCase):
             empty = GridBatch.from_zero_grids(device=device)
             result = empty.pruned_grid(empty.jagged_like(torch.empty(0, dtype=torch.bool, device=device)))
             self.assertEqual(result.grid_count, 0, device)
+            self.assertEqual(result.device, empty.device)
             # The mask's dtype and rank are checked before the empty-batch shortcut, as for a
             # non-empty batch.
             with self.assertRaisesRegex(ValueError, "boolean"):
@@ -794,7 +795,9 @@ class TestBatchedTopologyBuilder(unittest.TestCase):
     def test_merged_grid_of_empty_batches(self):
         for device in ("cuda", "cpu"):
             empty = GridBatch.from_zero_grids(device=device)
-            self.assertEqual(empty.merged_grid(empty).grid_count, 0, device)
+            result = empty.merged_grid(empty)
+            self.assertEqual(result.grid_count, 0, device)
+            self.assertEqual(result.device, empty.device)
 
     @parameterized.expand([("tile_boundaries",), ("wide_bbox",), ("empty_members",)])
     def test_chunked_build_matches_unchunked(self, name):
