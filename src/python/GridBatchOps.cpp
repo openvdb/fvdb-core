@@ -670,9 +670,6 @@ bind_grid_batch_ops(py::module &m) {
         [](const GBI &grid,
            const std::vector<int32_t> &factor,
            std::optional<fvdb::JaggedTensor> mask) {
-            if (grid.batchSize() == 0) {
-                return fvdb::detail::makeEmptyGridBatchData(grid.device());
-            }
             return ops::buildFineGridFromCoarse(grid, vecToCoord(factor), mask);
         },
         py::arg("grid"),

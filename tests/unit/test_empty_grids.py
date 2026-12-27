@@ -75,6 +75,32 @@ class TestBasicOps(unittest.TestCase):
         self.assertEqual(result.device, empty.device)
 
     @parameterized.expand(["cuda", "cpu"])
+    def test_upsample_grid_of_empty_batch(self, device):
+        """Check the binding directly because refined_grid validates factors in Python."""
+        empty = GridBatch.from_zero_grids(device=device)
+        with self.assertRaisesRegex(ValueError, "list of 3 integers"):
+            fvdb._fvdb_cpp.upsample_grid(empty.data, [2, 2])
+        with self.assertRaisesRegex(ValueError, "strictly positive"):
+            fvdb._fvdb_cpp.upsample_grid(empty.data, [2, 2, 0])
+
+        result = fvdb._fvdb_cpp.upsample_grid(empty.data, [2, 2, 2])
+        self.assertEqual(result.grid_count, 0)
+        self.assertEqual(result.device, empty.device)
+
+    @parameterized.expand(["cuda", "cpu"])
+    def test_upsample_grid_of_empty_batch_with_mask(self, device):
+        """Require a boolean subdivision mask even when the batch has zero grids."""
+        empty = GridBatch.from_zero_grids(device=device)
+        invalid_mask = empty.jagged_like(torch.empty(0, dtype=torch.float32, device=device))
+        with self.assertRaisesRegex(RuntimeError, "boolean tensor"):
+            empty.refined_grid(2, mask=invalid_mask)
+
+        mask = empty.jagged_like(torch.empty(0, dtype=torch.bool, device=device))
+        result = empty.refined_grid(2, mask=mask)
+        self.assertEqual(result.grid_count, 0)
+        self.assertEqual(result.device, empty.device)
+
+    @parameterized.expand(["cuda", "cpu"])
     def test_building_zero_voxels_constructor(self, device):
         expected_voxel_sizes = torch.tensor([[1.0, 1.0, 1.0]], device=device)
         expected_origins = torch.tensor([[0.0, 0.0, 0.0]], device=device)

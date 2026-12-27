@@ -544,6 +544,9 @@ buildFineGridFromCoarse(const GridBatchData &coarseBatchHdl,
                               std::to_string(subdivisionFactor[1]) + ", " +
                               std::to_string(subdivisionFactor[2]) + "]");
     }
+    if (coarseBatchHdl.batchSize() == 0) {
+        return makeEmptyGridBatchData(coarseBatchHdl.device());
+    }
     std::vector<nanovdb::Vec3d> fineVoxS, fineVoxO;
     fineVoxS.reserve(coarseBatchHdl.batchSize());
     fineVoxO.reserve(coarseBatchHdl.batchSize());
