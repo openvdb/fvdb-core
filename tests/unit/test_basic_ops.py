@@ -1215,6 +1215,50 @@ class TestBasicOps(unittest.TestCase):
 
             self.assertTrue(torch.abs(grid_vals_grad_t_flat - grid_vals_grad).max().item() < dtype_to_atol(dtype))
 
+    @expand_tests(
+        [
+            [op, feature_shape, *combo]
+            for op in ("refine", "max_pool", "avg_pool")
+            for feature_shape in ((4, 5), (1, 7), (2, 3, 4))
+            for combo in all_device_dtype_combos + bfloat16_combos
+        ]
+    )
+    def test_resample_multidim_features(self, op, feature_shape, device, dtype):
+        # Features of shape (N, *feature_shape) must give the same values and gradients as the same
+        # features flattened to (N, C).
+        r = torch.arange(8, device=device)
+        ijk = torch.stack([r, r, r], dim=1)
+        coarse_grid = GridBatch.from_ijk(JaggedTensor([ijk, ijk[:3]]))
+        fine_grid = coarse_grid.refined_grid(2)
+
+        if op == "refine":
+            src_grid, dst_grid = coarse_grid, fine_grid
+        else:
+            src_grid, dst_grid = fine_grid, coarse_grid
+
+        def run(features):
+            data = src_grid.jagged_like(features)
+            if op == "refine":
+                return src_grid.refine(2, data, fine_grid=dst_grid)[0].jdata
+            return getattr(src_grid, op)(2, data, coarse_grid=dst_grid)[0].jdata
+
+        features = torch.randn(src_grid.total_voxels, *feature_shape, device=device, dtype=dtype)
+        multidim = features.clone().requires_grad_(True)
+        flat = features.flatten(1).requires_grad_(True)
+
+        out = run(multidim)
+        out_flat = run(flat)
+        self.assertEqual(out.shape, (dst_grid.total_voxels, *feature_shape))
+        self.assertTrue(torch.equal(out.flatten(1), out_flat))
+
+        # Integer weights keep the gradient sums exact, whatever order CUDA atomics add them in.
+        weights = torch.randint(-8, 9, out.shape, device=device).to(dtype)
+        (out * weights).sum().backward()
+        (out_flat * weights.flatten(1)).sum().backward()
+        assert multidim.grad is not None and flat.grad is not None  # Removes type errors with .grad
+        self.assertEqual(multidim.grad.shape, features.shape)
+        self.assertTrue(torch.equal(multidim.grad.flatten(1), flat.grad))
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_to_indexless_cuda_device(self):
         # torch.device("cuda") carries no index; it means the current CUDA device, both when the
