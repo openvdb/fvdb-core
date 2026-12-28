@@ -170,7 +170,8 @@ DownsampleGridAvgPool(const GridBatchData &fineBatchHdl,
                                                                 stride,
                                                                 static_cast<scalar_t>(avgFactor));
                 };
-                forEachVoxelCUDA<384>(outCoarseData.size(1), coarseBatchHdl, avgPoolPerVoxel);
+                forEachVoxelCUDA<384>(
+                    outCoarseDataReshape.size(1), coarseBatchHdl, avgPoolPerVoxel);
             } else {
                 auto avgPoolPerVoxel = [=](int32_t batchIdx,
                                            int32_t leafIdx,
@@ -189,7 +190,7 @@ DownsampleGridAvgPool(const GridBatchData &fineBatchHdl,
                                                              stride,
                                                              static_cast<scalar_t>(avgFactor));
                 };
-                forEachVoxelCPU(outCoarseData.size(1), coarseBatchHdl, avgPoolPerVoxel);
+                forEachVoxelCPU(outCoarseDataReshape.size(1), coarseBatchHdl, avgPoolPerVoxel);
             }
         }),
         AT_EXPAND(AT_FLOATING_TYPES),
@@ -252,7 +253,7 @@ DownsampleGridAvgPoolBackward(const GridBatchData &coarseBatchHdl,
                                    stride,
                                    static_cast<scalar_t>(avgFactor));
                            };
-                           forEachVoxelCUDA<384>(fineData.size(1), coarseBatchHdl, cb);
+                           forEachVoxelCUDA<384>(fineDataReshape.size(1), coarseBatchHdl, cb);
                        } else {
                            auto cb = [=](int32_t batchIdx,
                                          int32_t leafIdx,
@@ -273,7 +274,7 @@ DownsampleGridAvgPoolBackward(const GridBatchData &coarseBatchHdl,
                                    stride,
                                    static_cast<scalar_t>(avgFactor));
                            };
-                           forEachVoxelCPU(fineData.size(1), coarseBatchHdl, cb);
+                           forEachVoxelCPU(fineDataReshape.size(1), coarseBatchHdl, cb);
                        }
                    }),
                    AT_EXPAND(AT_FLOATING_TYPES),

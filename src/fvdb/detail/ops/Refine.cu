@@ -159,7 +159,7 @@ UpsampleGridNearest(const GridBatchData &coarseBatchAccessor,
                                                                         outFineDataAcc,
                                                                         upsamplingFactor);
                 };
-                forEachVoxelCUDA<640>(outFineData.size(1), fineBatchAccessor, callback);
+                forEachVoxelCUDA<640>(outFineDataReshape.size(1), fineBatchAccessor, callback);
             } else if constexpr (DeviceTag == torch::kPrivateUse1) {
                 auto callback = [=] __device__(int32_t batchIdx,
                                                int32_t leafIdx,
@@ -176,7 +176,7 @@ UpsampleGridNearest(const GridBatchData &coarseBatchAccessor,
                                                                         outFineDataAcc,
                                                                         upsamplingFactor);
                 };
-                forEachVoxelPrivateUse1(outFineData.size(1), fineBatchAccessor, callback);
+                forEachVoxelPrivateUse1(outFineDataReshape.size(1), fineBatchAccessor, callback);
             } else {
                 auto callback = [=](int32_t batchIdx,
                                     int32_t leafIdx,
@@ -193,7 +193,7 @@ UpsampleGridNearest(const GridBatchData &coarseBatchAccessor,
                                                                      outFineDataAcc,
                                                                      upsamplingFactor);
                 };
-                forEachVoxelCPU(outFineData.size(1), fineBatchAccessor, callback);
+                forEachVoxelCPU(outFineDataReshape.size(1), fineBatchAccessor, callback);
             }
         }),
         AT_EXPAND(AT_FLOATING_TYPES),

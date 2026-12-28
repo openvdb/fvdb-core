@@ -182,7 +182,8 @@ DownsampleGridMaxPool(const GridBatchData &fineBatchHdl,
                                                                 poolingFactor,
                                                                 stride);
                 };
-                forEachVoxelCUDA<384>(outCoarseData.size(1), coarseBatchHdl, maxPoolPerVoxel);
+                forEachVoxelCUDA<384>(
+                    outCoarseDataReshape.size(1), coarseBatchHdl, maxPoolPerVoxel);
             } else if constexpr (DeviceTag == torch::kPrivateUse1) {
                 auto maxPoolPerVoxel = [=] __device__(int32_t batchIdx,
                                                       int32_t leafIdx,
@@ -200,7 +201,8 @@ DownsampleGridMaxPool(const GridBatchData &fineBatchHdl,
                                                                 poolingFactor,
                                                                 stride);
                 };
-                forEachVoxelPrivateUse1(outCoarseData.size(1), coarseBatchHdl, maxPoolPerVoxel);
+                forEachVoxelPrivateUse1(
+                    outCoarseDataReshape.size(1), coarseBatchHdl, maxPoolPerVoxel);
             } else {
                 auto maxPoolPerVoxel = [=](int32_t batchIdx,
                                            int32_t leafIdx,
@@ -218,7 +220,7 @@ DownsampleGridMaxPool(const GridBatchData &fineBatchHdl,
                                                              poolingFactor,
                                                              stride);
                 };
-                forEachVoxelCPU(outCoarseData.size(1), coarseBatchHdl, maxPoolPerVoxel);
+                forEachVoxelCPU(outCoarseDataReshape.size(1), coarseBatchHdl, maxPoolPerVoxel);
             }
         }),
         AT_EXPAND(AT_FLOATING_TYPES),
@@ -276,7 +278,7 @@ DownsampleGridMaxPoolBackward(const GridBatchData &coarseBatchHdl,
                                                                         poolingFactor,
                                                                         stride);
                 };
-                forEachVoxelCUDA<384>(fineData.size(1), coarseBatchHdl, cb);
+                forEachVoxelCUDA<384>(fineDataReshape.size(1), coarseBatchHdl, cb);
             } else if constexpr (DeviceTag == torch::kPrivateUse1) {
                 auto cb = [=] __device__(int32_t batchIdx,
                                          int32_t leafIdx,
@@ -295,7 +297,7 @@ DownsampleGridMaxPoolBackward(const GridBatchData &coarseBatchHdl,
                                                                         poolingFactor,
                                                                         stride);
                 };
-                forEachVoxelPrivateUse1(fineData.size(1), coarseBatchHdl, cb);
+                forEachVoxelPrivateUse1(fineDataReshape.size(1), coarseBatchHdl, cb);
             } else {
                 auto cb = [=](int32_t batchIdx,
                               int32_t leafIdx,
@@ -314,7 +316,7 @@ DownsampleGridMaxPoolBackward(const GridBatchData &coarseBatchHdl,
                                                                      poolingFactor,
                                                                      stride);
                 };
-                forEachVoxelCPU(fineData.size(1), coarseBatchHdl, cb);
+                forEachVoxelCPU(fineDataReshape.size(1), coarseBatchHdl, cb);
             }
         }),
         AT_EXPAND(AT_FLOATING_TYPES),
